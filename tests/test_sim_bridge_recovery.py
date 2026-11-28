@@ -448,6 +448,167 @@ class SIMAccessRecoveryTests(unittest.TestCase):
                 self.assertEqual(state["channel_error_code"], "sim_access_cleanup_incomplete")
 
 
+    def test_shutdown_during_reset_channel_after_close_does_not_double_close_or_exit_76(self):
+        class ResetRaceCard(bridge.ModemCard):
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.debug = False
+                self.timeout = 1.0
+                self.closed = []
+                self.reopened = 0
+                self.open_called_while_stopping = False
+                self._allocated = iter([1, 2, 3])
+                self._allocating = True
+                self._live = set()
+
+            def identity(self):
+                return {"imei": "123456789012345", "iccid": "8900000000000000001",
+                        "iccid_verified": True, "iccid_source": "card"}
+
+            def _iccid_from_card(self):
+                return "8900000000000000001"
+
+            def open_channel(self):
+                if self._allocating:
+                    ch = next(self._allocated)
+                    self._live.add(ch)
+                    if ch == 3:
+                        self._allocating = False
+                    return ch
+                stopping = getattr(self, "stopping", None)
+                if stopping is not None and stopping.is_set():
+                    self.open_called_while_stopping = True
+                    raise bridge.BridgeStopping("bridge is stopping")
+                self.reopened += 1
+                return 2
+
+            def csim(self, apdu):
+                # MANAGE CHANNEL CLOSE: 00 70 80 <ch> 00
+                if len(apdu) == 5 and apdu[:3] == b"\x00\x70\x80":
+                    ch = apdu[3]
+                    self.closed.append(ch)
+                    if ch not in self._live:
+                        return bytes.fromhex("6A86")
+                    self._live.remove(ch)
+                    if ch == 2 and getattr(self, "stopping", None) is not None:
+                        # Simulate SIGTERM arriving right after UICC confirms CLOSE(2)=9000
+                        # and before reset_channel() calls open_channel().
+                        self.stopping.set()
+                    return bytes.fromhex("9000")
+                return bytes.fromhex("9000")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temp:
+            metadata_path = Path(temp) / "modem.json"
+            card = ResetRaceCard()
+            reset_started = threading.Event()
+
+            def fake_serve(arbiter, _host, _port, slot, _atr, _debug, stopping=None):
+                if slot == 1:
+                    reset_started.set()
+                    try:
+                        arbiter.reset(slot)
+                    except bridge.BridgeStopping:
+                        return
+                else:
+                    reset_started.wait(1.0)
+                    stopping.wait(1.0)
+
+            argv = ["vpcd_modem_bridge.py", "--modem", "/dev/null", "--slots", "3",
+                    "--metadata-file", str(metadata_path), "--identity-refresh", "0"]
+            with patch.object(bridge.sys, "argv", argv),                     patch.object(bridge, "ModemCard", return_value=card),                     patch.object(bridge, "serve_slot", side_effect=fake_serve),                     patch.object(bridge.signal, "signal"):
+                rc = bridge.main()
+            metadata = json.loads(metadata_path.read_text())
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(card.open_called_while_stopping)
+        self.assertEqual(card.reopened, 0)
+        self.assertEqual(card.closed, [2, 1, 3])
+        self.assertEqual(card._live, set())
+        self.assertEqual(metadata["channel_status"], "stopped")
+        self.assertNotEqual(metadata.get("channel_error_code"), "sim_access_cleanup_incomplete")
+
+    def test_reset_channel_failed_close_keeps_channel_owned_for_fail_closed_cleanup(self):
+        class FailedCloseCard(bridge.ModemCard):
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.debug = False
+                self.timeout = 1.0
+                self.closed = []
+                self._allocated = iter([1, 2, 3])
+
+            def identity(self):
+                return {"imei": "123456789012345", "iccid": "8900000000000000001",
+                        "iccid_verified": True, "iccid_source": "card"}
+
+            def _iccid_from_card(self):
+                return "8900000000000000001"
+
+            def open_channel(self):
+                return next(self._allocated)
+
+            def csim(self, apdu):
+                if len(apdu) == 5 and apdu[:3] == b"\x00\x70\x80":
+                    ch = apdu[3]
+                    self.closed.append(ch)
+                    return bytes.fromhex("6A86") if ch == 2 else bytes.fromhex("9000")
+                return bytes.fromhex("9000")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temp:
+            metadata_path = Path(temp) / "modem.json"
+            card = FailedCloseCard()
+
+            def fake_serve(arbiter, _host, _port, slot, _atr, _debug, stopping=None):
+                if slot == 1:
+                    try:
+                        arbiter.reset(slot)
+                    except bridge.ModemError:
+                        stopping.set()
+                        return
+                else:
+                    stopping.wait(1.0)
+
+            argv = ["vpcd_modem_bridge.py", "--modem", "/dev/null", "--slots", "3",
+                    "--metadata-file", str(metadata_path), "--identity-refresh", "0"]
+            with patch.object(bridge.sys, "argv", argv),                     patch.object(bridge, "ModemCard", return_value=card),                     patch.object(bridge, "serve_slot", side_effect=fake_serve),                     patch.object(bridge.signal, "signal"):
+                rc = bridge.main()
+            metadata = json.loads(metadata_path.read_text())
+
+        self.assertEqual(rc, bridge.SIM_ACCESS_CLEANUP_EXIT)
+        self.assertEqual(card.closed, [2, 1, 2, 3])
+        self.assertEqual(metadata["channel_error_code"], "sim_access_cleanup_incomplete")
+        self.assertTrue(metadata["channel_cleanup_pending"])
+
+    def test_serve_slot_exits_quietly_on_bridge_stopping_without_reset_failure_log(self):
+        stopping = threading.Event()
+        card = bridge.ModemCard.__new__(bridge.ModemCard)
+        card.lock = threading.RLock()
+        card.stopping = stopping
+        card.open_channels = {1, 2, 3}
+        card.csim = Mock(side_effect=AssertionError("CLOSE must not be sent after stopping"))
+        sock = Mock()
+
+        def recv_side_effect(size):
+            if size == 2:
+                return b"\x00\x01"
+            stopping.set()
+            return b"\x02"
+
+        sock.recv.side_effect = recv_side_effect
+        printed = []
+        with patch("host.vpcd_modem_bridge.socket.create_connection", return_value=sock),                 patch("builtins.print", side_effect=lambda *a, **_k: printed.append(" ".join(map(str, a)))):
+            bridge.serve_slot(bridge.ChannelArbiter(card, 2), "127.0.0.1", 15361, 1, b"", False, stopping)
+
+        card.csim.assert_not_called()
+        self.assertEqual(card.open_channels, {1, 2, 3})
+        self.assertFalse(any("channel reset failed" in line for line in printed))
+
+
 class RecoveryBudgetTests(unittest.TestCase):
     def test_existing_corrupt_budget_fails_closed_without_replacing_original_file(self):
         for document in ("{", "[]", '{"a": {"failures": 1}}'):

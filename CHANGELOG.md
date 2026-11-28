@@ -2,6 +2,13 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [1.14.0-vmware.4] - 2026-11-28
+
+### Fixed
+- 修复 VPCD 卡桥在 `reset_channel()` 已确认关闭逻辑通道（`9000`）后、尚未重开前收到 `SIGTERM` 时，`main()` 清理阶段重复关闭同一通道导致退出码 `76`（`sim_access_cleanup_incomplete`）并永久锁死自动重建的竞态；卡桥按实卡回执实时维护已打开通道集合，`serve_slot` 优雅处理 `BridgeStopping`，真正关闭失败的通道继续保持 fail-closed。
+- 修复设备重新检测（`rescan`）在编排器刚拉起新卡桥进程、尚未完成串口初始化与通道分配时即提前写 `success`，以及控制面在就绪卡桥尚未接通 `pcscd` 前即标记重检完成并误报“未检测到 SIM”的竞态。
+- 修复后台 eSIM 恢复轮询在设备重新检测执行及 PC/SC 核对窗口期内抢先下发卡桥重启、打断刚重建卡桥的问题。
+
 ## [1.14.0-vmware.3] - 2026-11-28
 
 ### Fixed

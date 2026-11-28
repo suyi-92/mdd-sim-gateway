@@ -324,6 +324,68 @@ class MaintenanceReconciliationTests(unittest.IsolatedAsyncioTestCase):
         inserted.assert_awaited_once_with(
             target, 0, verify=True, operation_id='0123456789abcdef')
 
+    async def test_modem_rescan_waits_for_ready_vpcd_bridge_before_marking_applied(self):
+        import asyncio
+        target = 'VoWiFi Modem modem-a 00 00'
+        applied = asyncio.Event()
+        snapshots = [
+            [{'name': target, 'index': 0, 'present': False}],
+            [{'name': target, 'index': 0, 'present': True}],
+        ]
+        call_count = {'n': 0}
+        applied_after_ticks = []
+
+        def next_states():
+            idx = min(call_count['n'], len(snapshots) - 1)
+            call_count['n'] += 1
+            return snapshots[idx]
+
+        async def fake_insert(name, _index, **_kwargs):
+            main.hub.card_probe_results[name] = '0123456789abcdef'
+
+        loop = asyncio.get_running_loop()
+
+        def fake_wait(_timeout):
+            applied_after_ticks.append(main.hub.device_rescan_applied)
+            if main.hub.device_rescan_applied == '0123456789abcdef':
+                loop.call_soon_threadsafe(applied.set)
+
+        now = main.time.time()
+        with patch.object(main.hub, 'cards', {target: {'name': target, 'index': 0, 'present': False}}),                 patch.object(main.hub, 'card_probe_results', {}),                 patch.object(main.hub, 'lpa_busy', {}),                 patch.object(main.hub, 'device_rescan_applied', 'previous'),                 patch.object(main.hub, 'broadcast', new=AsyncMock()),                 patch.object(main.operations, 'device_rescan_status', return_value={
+                    'state': 'success', 'operation_id': '0123456789abcdef',
+                    'scope': 'device', 'device_id': 'modem-a', 'device_type': 'modem',
+                    'updated_at': now}),                 patch.object(main, '_device_identities', return_value={
+                    'modem-a': {'channel_status': 'ready', 'channel_allocated': 3}}),                 patch.object(main.card, 'reader_states', side_effect=next_states),                 patch.object(main.card, 'wait_for_change', side_effect=fake_wait),                 patch.object(main.os.path, 'getmtime', return_value=now),                 patch.object(main, '_on_card_insert', new=AsyncMock(side_effect=fake_insert)) as inserted:
+            monitor = asyncio.create_task(main.card_monitor())
+            try:
+                await asyncio.wait_for(applied.wait(), timeout=2)
+            finally:
+                monitor.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await monitor
+            self.assertEqual(main.hub.device_rescan_applied, '0123456789abcdef')
+
+        self.assertGreaterEqual(call_count['n'], 2)
+        self.assertEqual(applied_after_ticks[:2], ['previous', '0123456789abcdef'])
+        inserted.assert_awaited_once_with(
+            target, 0, verify=True, operation_id='0123456789abcdef')
+
+    def test_device_rescan_in_progress_blocks_competing_recovery_until_applied(self):
+        now = main.time.time()
+        with patch.object(main.hub, 'device_rescan_applied', 'old'),                 patch.object(main.operations, 'device_rescan_status', return_value={
+                    'state': 'running', 'operation_id': '0123456789abcdef', 'updated_at': now}):
+            self.assertTrue(main._device_rescan_in_progress())
+        with patch.object(main.hub, 'device_rescan_applied', 'old'),                 patch.object(main.operations, 'device_rescan_status', return_value={
+                    'state': 'success', 'operation_id': '0123456789abcdef', 'updated_at': now}):
+            self.assertTrue(main._device_rescan_in_progress())
+        with patch.object(main.hub, 'device_rescan_applied', '0123456789abcdef'),                 patch.object(main.operations, 'device_rescan_status', return_value={
+                    'state': 'success', 'operation_id': '0123456789abcdef', 'updated_at': now}):
+            self.assertFalse(main._device_rescan_in_progress())
+        with patch.object(main.hub, 'device_rescan_applied', 'old'),                 patch.object(main.operations, 'device_rescan_status', return_value={
+                    'state': 'success', 'operation_id': '0123456789abcdef',
+                    'updated_at': now - main.DEVICE_RESCAN_CONTROL_TIMEOUT_SECONDS - 5}):
+            self.assertFalse(main._device_rescan_in_progress())
+
     async def test_esim_refresh_updates_saved_subscription_not_only_memory(self):
         from control.app.sim import CardInfo
         old = {'id': 'line', 'iccid': 'fixture', 'imsi': 'old', 'mcc': '262', 'mnc': '01'}

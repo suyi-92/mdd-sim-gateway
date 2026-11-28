@@ -80,6 +80,7 @@ CLASH_API = os.environ.get("MDD_CLASH_API", "127.0.0.1:19090")
 BACKUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\.tar\.gz\Z")
 BACKUP_OPERATION_ID = re.compile(r"[0-9a-f]{16}\Z")
 DEVICE_RESCAN_OPERATION_ID = re.compile(r"[0-9a-f]{16}\Z")
+DEVICE_RESCAN_BRIDGE_READY_SECONDS = 15.0
 SERVICE_RESTART_SETTLE_SECONDS = {"services": 300, "host": 1800}
 DEVICE_STATE_VERSION = 3
 DEFAULT_DEVICE_CAPABILITIES = {
@@ -1611,6 +1612,48 @@ class Orchestrator:
                     error="; ".join(failures)[:600])
             return None
         return request
+
+    def _wait_rescan_bridges_settled(self, request: dict | None, discovered: list[dict], *,
+                                     timeout: float = DEVICE_RESCAN_BRIDGE_READY_SECONDS) -> bool:
+        """Wait boundedly for freshly spawned rescan bridge(s) to finish initial allocation.
+
+        reconcile_hardware() launches vpcd_modem_bridge.py asynchronously. Publishing
+        device-rescan-status=success before the new bridge opens the AT port, proves EF_ICCID
+        and allocates logical channels causes Control to observe empty VPCD slots and report
+        'No SIM present' while the bridge is still initializing.
+        """
+        if not request:
+            return False
+        scope = str(request.get("scope") or "all")
+        device_id = str(request.get("device_id") or "")
+        device_type = str(request.get("device_type") or "")
+        if scope == "device":
+            if device_type != "modem" or not device_id:
+                return False
+            targets = [device_id]
+        else:
+            targets = [str(item.get("id") or "") for item in discovered if item.get("id")]
+        pending = {
+            did: proc for did in targets
+            for proc in [self.bridges.get(did)]
+            if proc is not None and proc.poll() is None
+        }
+        if not pending:
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while pending:
+            for did, proc in list(pending.items()):
+                if proc.poll() is not None:
+                    pending.pop(did, None)
+                    continue
+                identity = read_json(self.data / "modems" / f"{did}.json")
+                if (int(identity.get("bridge_pid") or 0) == int(proc.pid)
+                        and str(identity.get("channel_status") or "") in {"ready", "error", "stopped"}):
+                    pending.pop(did, None)
+            if not pending or time.monotonic() >= deadline:
+                break
+            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+        return True
 
     def finish_device_rescan(self, request: dict | None, discovered: list[dict],
                              assignments: dict, *, error: str = ""):
@@ -4842,6 +4885,8 @@ class Orchestrator:
             # for stable enumeration, but never receive a bridge process or usable SIM channel.
             assignments = self.reconcile_hardware(
                 desired, active_desired, through_modemmanager=cellular_required)
+            if device_rescan:
+                self._wait_rescan_bridges_settled(device_rescan, discovered)
             self.finish_bridge_restart_requests(present_ids)
             self.publish_device_status(desired_devices, assignments)
             self.publish_host_diagnostics(discovered, assignments, mm_active,

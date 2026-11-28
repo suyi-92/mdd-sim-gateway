@@ -61,6 +61,8 @@ ESIM_CARD_REFRESH_INTERVAL = float(
     os.environ.get("MDD_ESIM_CARD_REFRESH_INTERVAL", "0.75"))
 ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT = float(
     os.environ.get("MDD_ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT", "25"))
+DEVICE_RESCAN_VPCD_CONNECT_GRACE_SECONDS = float(
+    os.environ.get("MDD_DEVICE_RESCAN_VPCD_CONNECT_GRACE", "6"))
 ESIM_CARD_CONFIRM_WAIT_SECONDS = float(
     os.environ.get("MDD_ESIM_CARD_CONFIRM_WAIT", "45"))
 ESIM_LINE_RECOVERY_ATTEMPTS = int(
@@ -1756,6 +1758,58 @@ async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
     return False
 
 
+def _rescan_waiting_for_vpcd_presence(
+    rescan_status: dict,
+    current: dict,
+    rescan_target,
+) -> bool:
+    """Keep a completed modem rescan open briefly while a ready bridge dials pcscd."""
+    updated_at = rescan_status.get("updated_at")
+    if not updated_at:
+        return False
+    try:
+        age = time.time() - float(updated_at)
+    except (TypeError, ValueError):
+        return False
+    if age < 0 or age >= DEVICE_RESCAN_VPCD_CONNECT_GRACE_SECONDS:
+        return False
+    readers_by_modem: dict[str, list[dict]] = {}
+    for name, state in current.items():
+        if not rescan_target(name, state):
+            continue
+        hardware_id = device_state.vpcd_modem_hardware_id(name)
+        if hardware_id:
+            readers_by_modem.setdefault(hardware_id, []).append(state)
+    if not readers_by_modem:
+        return False
+    identities = _device_identities()
+    for hardware_id, states in readers_by_modem.items():
+        if any(state.get("present") for state in states):
+            continue
+        identity = identities.get(hardware_id) or {}
+        if (identity.get("channel_status") == "ready"
+                and int(identity.get("channel_allocated") or 0) >= 1):
+            return True
+    return False
+
+
+def _device_rescan_in_progress() -> bool:
+    """True while a hardware rescan is running or waiting for Control PC/SC reconciliation."""
+    status = operations.device_rescan_status()
+    state = str(status.get("state") or "")
+    if state in {"requested", "running"}:
+        return True
+    operation_id = str(status.get("operation_id") or "")
+    if state == "success" and operation_id and hub.device_rescan_applied != operation_id:
+        try:
+            age = (max(0.0, time.time() - float(status["updated_at"]))
+                   if status.get("updated_at") else 0.0)
+        except (TypeError, ValueError):
+            age = 0.0
+        return age <= DEVICE_RESCAN_CONTROL_TIMEOUT_SECONDS
+    return False
+
+
 async def card_monitor():
     """Real-time monitor for BOTH reader hotplug (plug/unplug) and card insert/remove.
     State is keyed by reader NAME: PC/SC indices shift when a reader is unplugged, so
@@ -1936,6 +1990,9 @@ async def card_monitor():
                 pending = [name for name, state in current.items()
                            if rescan_target(name, state) and state.get("present")
                            and hub.card_probe_results.get(name) != rescan_id]
+                if not pending and _rescan_waiting_for_vpcd_presence(
+                        rescan_status, current, rescan_target):
+                    pending = ["vpcd_connecting"]
                 if pending:
                     # Host discovery is only the first phase. Keep the operation open while
                     # its exact-generation SIM reads still own PC/SC, including after the
@@ -5601,9 +5658,10 @@ async def _advance_esim_cellular_recovery(task: dict) -> None:
 async def esim_cellular_recovery_poller() -> None:
     while True:
         try:
-            await _reconcile_failed_profile_outcomes()
-            for task in await asyncio.to_thread(esim_recoveries.active):
-                await _advance_esim_cellular_recovery(task)
+            if not _device_rescan_in_progress():
+                await _reconcile_failed_profile_outcomes()
+                for task in await asyncio.to_thread(esim_recoveries.active):
+                    await _advance_esim_cellular_recovery(task)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa - one damaged task must not stop later recovery

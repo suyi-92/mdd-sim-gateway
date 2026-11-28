@@ -1794,6 +1794,39 @@ modem.3gpp.registration-state : unknown
             self.assertNotIn(["systemctl", "restart", "ModemManager.service"], calls)
             self.assertNotIn(["systemctl", "restart", "pcscd.service"], calls)
 
+    def test_device_rescan_waits_for_spawned_bridge_to_settle_before_finishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = Orchestrator(root / "data", root, dry_run=False)
+            app.root.mkdir(parents=True)
+            metadata = app.data / "modems" / "modem-a.json"
+            metadata.parent.mkdir(parents=True, exist_ok=True)
+            mdd_orchestrator.atomic_json(metadata, {
+                "bridge_pid": 9001, "channel_status": "allocating",
+            })
+            proc = SimpleNamespace(pid=9001, poll=lambda: None)
+            app.bridges["modem-a"] = proc
+            ticks = {"n": 0}
+
+            def fake_sleep(_delay):
+                ticks["n"] += 1
+                if ticks["n"] == 2:
+                    mdd_orchestrator.atomic_json(metadata, {
+                        "bridge_pid": 9001, "channel_status": "ready", "channel_allocated": 3,
+                    })
+
+            request = {"operation_id": "0123456789abcdef", "requested_at": 1000,
+                       "scope": "device", "device_id": "modem-a", "device_type": "modem"}
+            with patch("host.mdd_orchestrator.time.sleep", side_effect=fake_sleep):
+                waited = app._wait_rescan_bridges_settled(request, [{"id": "modem-a"}], timeout=5.0)
+            self.assertTrue(waited)
+            self.assertEqual(ticks["n"], 2)
+
+            # A bridge that already exited (e.g. no SIM) must not stall the rescan wait.
+            app.bridges["modem-a"] = SimpleNamespace(pid=9002, poll=lambda: 1)
+            with patch("host.mdd_orchestrator.time.sleep", side_effect=AssertionError("must not sleep")):
+                self.assertFalse(app._wait_rescan_bridges_settled(request, [{"id": "modem-a"}], timeout=5.0))
+
     def test_only_a_recent_service_restart_is_settled_as_success(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

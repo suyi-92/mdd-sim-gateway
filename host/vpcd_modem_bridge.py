@@ -687,7 +687,12 @@ class ModemCard:
             # EC25's AT+CSIM rejects the four-byte Case-1 form as a bare AT ERROR. Include
             # Le=00 so MANAGE CHANNEL CLOSE is accepted and an interrupted bridge does not
             # leak channels until the modem is reset.
-            return self.csim(bytes((0x00, 0x70, 0x80, channel, 0x00))) == bytes.fromhex("9000")
+            closed = self.csim(bytes((0x00, 0x70, 0x80, channel, 0x00))) == bytes.fromhex("9000")
+            if closed:
+                open_channels = getattr(self, "open_channels", None)
+                if isinstance(open_channels, set):
+                    open_channels.discard(channel)
+            return closed
         except (ModemError, OSError):
             return False
 
@@ -761,13 +766,26 @@ class ModemCard:
         if channel not in range(1, LOGICAL_CHANNEL_MAX + 1):
             raise ModemError("cannot reset an unowned logical channel")
         with self.lock:
+            stopping = getattr(self, "stopping", None)
+            if stopping is not None and stopping.is_set():
+                raise BridgeStopping("bridge is stopping")
             response = self.csim(bytes((0x00, 0x70, 0x80, channel, 0x00)))
             if response != bytes.fromhex("9000"):
                 raise ModemError("logical channel close failed")
+            # The UICC has confirmed this channel is closed. Record that immediately so a
+            # concurrent SIGTERM before reopen does not double-close it in main()'s finally
+            # block and misclassify graceful shutdown as sim_access_cleanup_incomplete.
+            open_channels = getattr(self, "open_channels", None)
+            if isinstance(open_channels, set):
+                open_channels.discard(channel)
+            if stopping is not None and stopping.is_set():
+                raise BridgeStopping("bridge is stopping")
             replacement = self.open_channel()
             if replacement != channel:
                 # A stale/duplicate reply may name a sibling. Do not close or steal it.
                 raise ModemError("logical channel number changed during reset")
+            if isinstance(open_channels, set):
+                open_channels.add(channel)
 
     def transmit(self, apdu, channel):
         rewritten, local_response = self.on_channel(apdu, channel)
@@ -891,6 +909,8 @@ def serve_slot(arbiter, host, port, slot, atr, debug, stopping=None):
                     continue
                 response = arbiter.transmit(slot, payload)
                 sock.sendall(struct.pack(">H", len(response)) + response)
+        except BridgeStopping:
+            return
         except ModemError:
             # A failed close/reopen leaves the slot unusable. Exiting this worker makes the
             # bridge supervisor retire the generation instead of publishing a false 9000.
@@ -1087,6 +1107,7 @@ def main():
         print("[bridge] %s" % exc, flush=True)
         card.close()
         raise
+    card.open_channels = set(channels)
     slot_channels = slot_channel_map(channels, args.slots)
     static_metadata.update(logical_channel_metadata(channels, args.slots, "ready",
                                                     slot_channels=slot_channels))
@@ -1184,8 +1205,13 @@ def main():
                                                 "updated_at": int(time.time())})
             card.close()
             return 0
+        open_channels = getattr(card, "open_channels", None)
+        channels_to_close = (
+            [channel for channel in channels if channel in open_channels]
+            if isinstance(open_channels, set) else list(channels)
+        )
         unclosed = []
-        for channel in channels:
+        for channel in channels_to_close:
             if card.close_channel(channel) is not True:
                 unclosed.append(channel)
         if unclosed:

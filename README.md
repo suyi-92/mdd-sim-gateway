@@ -13,7 +13,15 @@
   <a href="docs/ARCHITECTURE.md">架构</a>
 </p>
 
-## 本轮新增：1.14.0-vmware.3
+## 本轮新增：1.14.0-vmware.4
+
+修复蜂窝模块重新检测及卡桥重启时的多处并发竞态：VPCD 卡桥实时追踪已打开的逻辑通道，避免
+`reset_channel()` 刚关闭通道即遇 `SIGTERM` 时在退出清理阶段重复关闭并误触发
+`sim_access_cleanup_incomplete` 永久锁死（真正关闭失败仍保持 fail-closed）；编排器与控制面
+在设备重检时有界等待新卡桥完成通道分配并接入 `pcscd` 后再宣告完成，避免误报“未检测到 SIM”；
+后台 eSIM 恢复轮询在设备重检完成并核对前暂停介入，防止中途打断刚重建的卡桥。
+
+### 1.14.0-vmware.3
 
 修复蜂窝模块（尤其是飞行模式直连串口）执行 eSIM 切卡触发 eUICC REFRESH 时，串口返回
 `+CME ERROR: phone failure` 导致 VPCD 卡桥在关闭旧通道阶段以 `sim_access_cleanup_incomplete`
