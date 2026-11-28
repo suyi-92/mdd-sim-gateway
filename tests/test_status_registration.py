@@ -55,6 +55,32 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason_code"], "reg_rejected")
         self.assertEqual(result["detail"]["sip_status"], 403)
 
+    async def test_temporal_and_retry_fatal_sip_rejections_retain_status_codes(self):
+        cases = (
+            ("WARNING: Temporal response '503' received from 'sip:x' on registration attempt "
+             "to 'sip:y', retrying in '135'", 503),
+            ("WARNING: '500' fatal response received from 'sip:x' on registration attempt "
+             "to 'sip:y', retrying in '30' seconds", 500),
+            ("WARNING: 403 Forbidden fatal response received from 'sip:x' on registration "
+             "attempt to 'sip:y', retrying in '30' seconds", 403),
+        )
+        for line, expected_code in cases:
+            with self.subTest(expected_code=expected_code), self.base, \
+                    patch.object(status.engine, "logs", return_value=line), \
+                    patch.object(status.engine, "registration_state", return_value="Rejected"):
+                result = await status.compute(self.inst, None)
+            self.assertEqual(result["reason_code"], "reg_rejected")
+            self.assertEqual(result["detail"]["sip_status"], expected_code)
+            kept = status.engine._sip_evidence(line)
+            self.assertEqual(len(kept), 1)
+            self.assertIn(str(expected_code), kept[0])
+
+    async def test_sip_evidence_retains_volte_reregister_fallback_notice(self):
+        notice = ("NOTICE[100]: VoLTE re-registration rejected with '503' (Retry-After: 135s); "
+                  "falling back to fresh initial registration in 1s")
+        kept = status.engine._sip_evidence(notice)
+        self.assertEqual(kept, [notice])
+
     async def test_real_registration_attempt_wording_is_unanswered(self):
         real = ("schedule_retry: No response received from 'sip:x' on registration "
                 "attempt to 'sip:y', retrying in '30'")

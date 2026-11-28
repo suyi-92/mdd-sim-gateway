@@ -140,6 +140,10 @@ _SIP_EVIDENCE = re.compile(
     r"SIP/2\.0 \d{3}"                       # response status line
     r"|^(?:REGISTER|INVITE|MESSAGE|SUBSCRIBE) sip:"   # request line
     r"|No response received"                # the registration timed out with no answer
+    r"|(?:Fatal|Temporal) response '\d+'"   # Asterisk registration rejection with SIP code
+    r"|'\d+' fatal response"                # Asterisk fatal_retry_interval rejection line
+    r"|\b\d{3} Forbidden fatal response"    # Asterisk forbidden_retry_interval rejection line
+    r"|VoLTE re-registration rejected with '\d+'"  # VoLTE re-REGISTER 5xx fallback notice
     r"|transport '[^']+' failed"            # the tunnel died under an established transport
     r"|Status: \w+"                         # Asterisk's own registration verdict
     r"|Failed to authenticate"
@@ -341,7 +345,11 @@ def registration_failure_evidence(log_tail: str) -> dict:
         # deliberately does not match and therefore remains on the conservative slow path.
         if "no response received" in low:
             return {"kind": "unanswered"}
-        match = re.search(r"fatal response '(\d+)'", low)
+        match = (
+            re.search(r"(?:fatal|temporal) response '(\d+)'", low)
+            or re.search(r"'(\d+)' fatal response", low)
+            or re.search(r"\b(\d{3})\s+forbidden fatal response", low)
+        )
         if match:
             return {"kind": "rejected", "sip_status": int(match.group(1))}
     return {"kind": "unknown"}

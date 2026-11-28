@@ -2,6 +2,12 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [1.14.0-vmware.5] - 2026-11-28
+
+### Fixed
+- 修复部分 IMS 核心网（如 Telefónica 德国 O2 `262-03`、英国 O2 `234-10` 等 Mavenir P-CSCF）在既建 IPsec SA 上收到周期性 VoLTE 续期（`VOLTE_STATE_REREGISTER`）时返回 `503 Service Unavailable`（`RegSessCtx` 拒收并附带 100～600 秒 `Retry-After`）或 `500`/`504` 导致线路在每次 50 分钟续期窗口被迫进入长退避、触发控制面 90 秒健康冻结重建与断线的问题。新增 Asterisk 补丁 `volte_reregister_5xx_fallback.py`，遵循 3GPP TS 24.229 §5.1.1.4.1 在同 SA 续期遭遇 `500`/`503`/`504` 时立即（1 秒后）单次无缝回退为全新初始注册（`VOLTE_STATE_REGISTER`，新 SPI/端口，不中断底层 ePDG 隧道）；若运营商真正过载导致新初始注册仍被拒，则自动按原 `Retry-After` 正常退避，且不影响续期直接返回 `200 OK` 或 `401` 的运营商。
+- 修复控制面 `registration_failure_evidence()` 与 `_SIP_EVIDENCE` 仅识别 `Fatal response '<code>'` 而漏掉 Asterisk `Temporal response '503'`、`'500' fatal response`、`403 Forbidden fatal response` 日志行的问题，使诊断归档与状态详情准确保留 SIP 拒绝状态码及续期回退记录。
+
 ## [1.14.0-vmware.4] - 2026-11-28
 
 ### Fixed

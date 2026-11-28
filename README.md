@@ -13,7 +13,16 @@
   <a href="docs/ARCHITECTURE.md">架构</a>
 </p>
 
-## 本轮新增：1.14.0-vmware.4
+## 本轮新增：1.14.0-vmware.5
+
+修复 Telefónica O2 等 Mavenir IMS 核心网在既建 IPsec SA 周期性 VoLTE 续期时返回
+`503 Service Unavailable`（附带数分钟 `Retry-After`）或 `500`/`504` 导致线路每 50 分钟
+断线重连的问题：新增 Asterisk 补丁 `volte_reregister_5xx_fallback.py`，在同 SA 续期遇
+`500`/`503`/`504` 时单次无缝回退为全新初始注册（不中断底层 ePDG 隧道，真过载仍正常遵守
+`Retry-After` 退避，且跨读卡器/SIM 通用）；同步补齐控制面对 `Temporal response '503'` 等
+Asterisk 注册拒收日志的状态码提取与诊断留证。
+
+### 1.14.0-vmware.4
 
 修复蜂窝模块重新检测及卡桥重启时的多处并发竞态：VPCD 卡桥实时追踪已打开的逻辑通道，避免
 `reset_channel()` 刚关闭通道即遇 `SIGTERM` 时在退出清理阶段重复关闭并误触发
