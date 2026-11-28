@@ -47,6 +47,86 @@ class EnableOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 await main._esim_enable_verified('reader', 'target-card')
         self.assertIs(caught.exception, original)
 
+    async def test_modem_enable_confirms_target_after_refresh_bridge_rebuild_without_replaying_write(self):
+        enable_error = lpa.LpaError(
+            'es10c_enable_profile',
+            transport_detail='MDD_LPAC_DIAG begin=profile\nMDD_LPAC_DIAG stage=response_status sw=6F00\nMDD_LPAC_DIAG end=profile',
+        )
+        card_gone = lpa.LpaError('euicc_init', detail='SCARD_E_NO_SMARTCARD')
+        identities = [
+            {'modem-1': {'bridge_pid': 101, 'bridge_generation': 'gen-1', 'channel_status': 'ready',
+                         'channel_allocated': 3, 'iccid_verified': True, 'iccid_source': 'card'}},
+            {'modem-1': {'bridge_pid': 101, 'bridge_generation': 'gen-1', 'channel_status': 'error',
+                         'channel_error': 'card_identity_changed', 'channel_allocated': 0}},
+            {'modem-1': {'bridge_pid': 202, 'bridge_generation': 'gen-2', 'channel_status': 'ready',
+                         'channel_allocated': 3, 'iccid_verified': True, 'iccid_source': 'card',
+                         'iccid': 'target-card'}},
+        ]
+        with patch.object(main.hub, 'cards', {'VoWiFi Modem modem-1 00 00': {'iccid': 'old-card'}}), \
+                patch.object(main, '_device_identities', side_effect=identities), \
+                patch.object(main.device_state, 'status', return_value={'devices': {}}), \
+                patch.object(lpa, 'profile_enable', new=AsyncMock(side_effect=enable_error)) as enable, \
+                patch.object(lpa, 'profile_list', new=AsyncMock(side_effect=[
+                    card_gone, card_gone, card_gone,
+                    [{'iccid': 'target-card', 'profileState': 'enabled'}],
+                ])) as listing, \
+                patch.object(main, 'ESIM_CARD_REFRESH_INTERVAL', 0), \
+                patch.object(main, 'ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT', 1.0), \
+                patch.object(lpa, 'maybe_process_notifications', new=AsyncMock()) as notify:
+            await main._esim_enable_verified(
+                'VoWiFi Modem modem-1 00 00', 'target-card', aid='fixture-aid',
+                hardware_id='modem-1', process_notifications=False)
+        enable.assert_awaited_once()
+        self.assertEqual(listing.await_count, 4)
+        notify.assert_not_awaited()
+
+    async def test_modem_enable_returns_original_error_when_rebuilt_bridge_proves_old_profile(self):
+        enable_error = lpa.LpaError('es10c_enable_profile')
+        card_gone = lpa.LpaError('euicc_init', detail='SCARD_E_NO_SMARTCARD')
+        identities = [
+            {'modem-1': {'bridge_pid': 101, 'bridge_generation': 'gen-1', 'channel_status': 'ready'}},
+            {'modem-1': {'bridge_pid': 202, 'bridge_generation': 'gen-2', 'channel_status': 'ready',
+                         'channel_allocated': 3, 'iccid_verified': True, 'iccid_source': 'card',
+                         'iccid': 'old-card'}},
+        ]
+        with patch.object(main.hub, 'cards', {'VoWiFi Modem modem-1 00 00': {'iccid': 'old-card'}}), \
+                patch.object(main, '_device_identities', side_effect=identities), \
+                patch.object(main.device_state, 'status', return_value={'devices': {}}), \
+                patch.object(lpa, 'profile_enable', new=AsyncMock(side_effect=enable_error)), \
+                patch.object(lpa, 'profile_list', new=AsyncMock(side_effect=[
+                    card_gone, card_gone, card_gone,
+                    [{'iccid': 'old-card', 'profileState': 'enabled'}],
+                ])), \
+                patch.object(main, 'ESIM_CARD_REFRESH_INTERVAL', 0), \
+                patch.object(main, 'ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT', 1.0):
+            with self.assertRaises(lpa.LpaError) as caught:
+                await main._esim_enable_verified(
+                    'VoWiFi Modem modem-1 00 00', 'target-card', hardware_id='modem-1',
+                    process_notifications=False)
+        self.assertIs(caught.exception, enable_error)
+
+    async def test_modem_enable_fails_fast_when_bridge_cleanup_blocked(self):
+        enable_error = lpa.LpaError('es10c_enable_profile')
+        card_gone = lpa.LpaError('euicc_init', detail='SCARD_E_NO_SMARTCARD')
+        identities = [
+            {'modem-1': {'bridge_pid': 101, 'bridge_generation': 'gen-1', 'channel_status': 'ready'}},
+            {'modem-1': {'bridge_pid': 101, 'bridge_generation': 'gen-1', 'channel_status': 'error',
+                         'channel_error_code': 'sim_access_cleanup_incomplete'}},
+        ]
+        with patch.object(main.hub, 'cards', {'VoWiFi Modem modem-1 00 00': {'iccid': 'old-card'}}), \
+                patch.object(main, '_device_identities', side_effect=identities), \
+                patch.object(main.device_state, 'status', return_value={'devices': {}}), \
+                patch.object(lpa, 'profile_enable', new=AsyncMock(side_effect=enable_error)), \
+                patch.object(lpa, 'profile_list', new=AsyncMock(side_effect=[card_gone, card_gone, card_gone])) as listing, \
+                patch.object(main, 'ESIM_CARD_REFRESH_INTERVAL', 0), \
+                patch.object(main, 'ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT', 10.0):
+            with self.assertRaises(main.HTTPException) as caught:
+                await main._esim_enable_verified(
+                    'VoWiFi Modem modem-1 00 00', 'target-card', hardware_id='modem-1',
+                    process_notifications=False)
+        self.assertEqual(caught.exception.detail['code'], 'profile_enable_unconfirmed')
+        self.assertEqual(listing.await_count, 3)
+
     async def test_uncertain_modem_enable_keeps_recovery_visible_and_old_line_stopped(self):
         updates = AsyncMock()
         error = main.HTTPException(409, {'code': 'profile_enable_unconfirmed'})

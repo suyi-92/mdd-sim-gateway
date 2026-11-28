@@ -385,6 +385,68 @@ class SIMAccessRecoveryTests(unittest.TestCase):
             self.assertEqual(state["channel_allocated"], 1)
             self.assertEqual(state["logical_channels"][0]["channel"], 2)
 
+    def test_shutdown_detects_card_identity_change_after_refresh_without_closing_old_channels(self):
+        with tempfile.TemporaryDirectory() as temp:
+            metadata = Path(temp) / "modem.json"
+            card = Mock()
+            card.identity.return_value = {
+                "imei": "490154203237518",
+                "iccid": "8900000000000000001",
+                "iccid_verified": True,
+                "iccid_source": "card",
+            }
+            card.open_channel.side_effect = (1, 2, 3)
+            card._iccid_from_card.side_effect = ["", "8900000000000000002"]
+            thread = Mock()
+            thread.is_alive.return_value = False
+            with patch.object(bridge.sys, "argv", ["bridge", "--modemmanager", "0",
+                                                  "--identity-refresh", "0",
+                                                  "--metadata-file", str(metadata)]), \
+                    patch.object(bridge, "ModemManagerCard", return_value=card), \
+                    patch.object(bridge.threading, "Thread", return_value=thread), \
+                    patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_INTERVAL", 0), \
+                    patch.object(bridge.signal, "signal"):
+                self.assertEqual(bridge.main(), 0)
+            card.close_channel.assert_not_called()
+            card.close.assert_called_once()
+            state = json.loads(metadata.read_text())
+            self.assertEqual(state["channel_error"], "card_identity_changed")
+            self.assertEqual(state["iccid"], "8900000000000000002")
+            self.assertTrue(state["iccid_verified"])
+            self.assertEqual(state["iccid_source"], "card")
+            self.assertEqual(state["channel_allocated"], 0)
+            self.assertNotIn("channel_error_code", state)
+
+    def test_shutdown_still_fails_closed_when_same_card_or_unreadable_close_fails(self):
+        for probed in ("8900000000000000001", ""):
+            with self.subTest(probed=probed), tempfile.TemporaryDirectory() as temp:
+                metadata = Path(temp) / "modem.json"
+                card = Mock()
+                card.identity.return_value = {
+                    "imei": "490154203237518",
+                    "iccid": "8900000000000000001",
+                    "iccid_verified": True,
+                    "iccid_source": "card",
+                }
+                card.open_channel.side_effect = (1, 2, 3)
+                card._iccid_from_card.return_value = probed
+                card.close_channel.return_value = False
+                thread = Mock()
+                thread.is_alive.return_value = False
+                with patch.object(bridge.sys, "argv", ["bridge", "--modemmanager", "0",
+                                                      "--identity-refresh", "0",
+                                                      "--metadata-file", str(metadata)]), \
+                        patch.object(bridge, "ModemManagerCard", return_value=card), \
+                        patch.object(bridge.threading, "Thread", return_value=thread), \
+                        patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_SECONDS", 0.01), \
+                        patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_INTERVAL", 0), \
+                        patch.object(bridge.signal, "signal"):
+                    self.assertEqual(bridge.main(), bridge.SIM_ACCESS_CLEANUP_EXIT)
+                self.assertEqual(card.close_channel.call_count, 3)
+                state = json.loads(metadata.read_text())
+                self.assertTrue(state["channel_cleanup_pending"])
+                self.assertEqual(state["channel_error_code"], "sim_access_cleanup_incomplete")
+
 
 class RecoveryBudgetTests(unittest.TestCase):
     def test_existing_corrupt_budget_fails_closed_without_replacing_original_file(self):
@@ -756,6 +818,40 @@ class NativeSupervisorRecoveryTests(unittest.TestCase):
                 self.assertEqual(state["state"], "failed")
                 self.assertEqual(state["error"], "sim_access_cleanup_incomplete")
                 self.assertFalse(self.app(temp)._bridge_retry_due("a"))
+
+    def test_verified_card_identity_retirement_rebuilds_without_crash_backoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = self.app(temp)
+            metadata = app.data / "modems" / "a.json"
+            metadata.parent.mkdir(parents=True, exist_ok=True)
+            metadata.write_text(json.dumps({
+                "hardware_id": "a", "bridge_pid": 4321,
+                "channel_error": "card_identity_changed",
+                "iccid": "8900000000000000002", "iccid_verified": True,
+            }))
+            proc = SimpleNamespace(pid=4321, returncode=0)
+            with patch.object(bridge.time, "time", return_value=10000):
+                app._record_bridge_exit("a", proc, 9950)
+            self.assertNotIn("a", app._bridge_failures)
+            self.assertTrue(app._bridge_retry_due("a"))
+            self.assertEqual(app.sim_access_recovery.records, {})
+            # Rapid repeat inside cooldown still falls back to normal backoff.
+            with patch.object(bridge.time, "time", return_value=10001):
+                app._record_bridge_exit("a", proc, 10000)
+            self.assertIn("a", app._bridge_failures)
+            with patch.object(bridge.time, "time", return_value=10002):
+                self.assertFalse(app._bridge_retry_due("a"))
+
+    def test_sleep_for_work_wakes_immediately_when_a_bridge_exits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = self.app(temp)
+            exited = Mock()
+            exited.poll.return_value = 0
+            app.bridges["a"] = exited
+            started = bridge.time.monotonic()
+            with patch.object(app, "_input_mtimes", return_value=(1,)):
+                app._sleep_for_work(15.0, observed_inputs=(1,))
+            self.assertLess(bridge.time.monotonic() - started, 1.0)
 
 
 if __name__ == "__main__":

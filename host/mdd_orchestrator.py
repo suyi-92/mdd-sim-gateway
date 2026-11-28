@@ -416,6 +416,7 @@ CAPABILITY_POLL_BUDGET_SECONDS = 180.0
 # its failure history forgotten; and a freshly spawned process only counts as running once
 # it has outlived the settle window when there is a recorded failure to live down.
 BRIDGE_RETRY_BASE_SECONDS = 15.0
+BRIDGE_IDENTITY_RETIRE_COOLDOWN_SECONDS = 5.0
 BRIDGE_RETRY_CEILING_SECONDS = 600.0
 BRIDGE_STABLE_SECONDS = 60.0
 BRIDGE_SETTLE_SECONDS = 5.0
@@ -960,6 +961,7 @@ class Orchestrator:
         # status document reported every freshly respawned process as a running bridge.
         self._bridge_started: dict[str, float] = {}
         self._bridge_failures: dict[str, dict] = {}
+        self._bridge_identity_retired_at: dict[str, float] = {}
         bridge_recovery = read_json(self.bridge_recovery_path)
         self._bridge_terminal: dict[str, dict] = (
             bridge_recovery.get("devices") or {}
@@ -2067,7 +2069,26 @@ class Orchestrator:
 
     def _record_bridge_exit(self, hwid: str, proc, started: float) -> None:
         """Keep an exited bridge visible instead of silently respawning over it."""
-        uptime = time.time() - started if started else 0.0
+        now = time.time()
+        uptime = now - started if started else 0.0
+        metadata = read_json(self.data / "modems" / f"{hwid}.json")
+        pid = getattr(proc, "pid", None)
+        identity_retired = (
+            proc.returncode == 0
+            and isinstance(pid, int) and pid > 0
+            and metadata.get("hardware_id") == hwid
+            and metadata.get("bridge_pid") == pid
+            and metadata.get("channel_error") == "card_identity_changed"
+            and metadata.get("iccid_verified") is True
+            and bool(str(metadata.get("iccid") or "").strip())
+        )
+        if (identity_retired and now - self._bridge_identity_retired_at.get(hwid, 0.0)
+                >= BRIDGE_IDENTITY_RETIRE_COOLDOWN_SECONDS):
+            self._bridge_identity_retired_at[hwid] = now
+            self._bridge_failures.pop(hwid, None)
+            self.sim_access_recovery.record_exit(hwid, 0, uptime)
+            self.log(f"SIM bridge for {hwid} retired after card identity change; rebuilding")
+            return
         previous = self._bridge_failures.get(hwid)
         command = self._bridge_commands.get(hwid) or []
         backend = "modemmanager" if "--modemmanager" in command else "direct-serial"
@@ -4906,6 +4927,8 @@ class Orchestrator:
         poll_interval = min(self.interval, INPUT_WAKE_POLL_SECONDS)
         while not self.stop:
             if self._input_mtimes() != watched:
+                return
+            if any(proc.poll() is not None for proc in self.bridges.values()):
                 return
             remaining = deadline - time.time()
             if remaining <= 0:

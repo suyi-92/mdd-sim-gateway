@@ -59,6 +59,8 @@ ESIM_CARD_REFRESH_ATTEMPTS = int(
     os.environ.get("MDD_ESIM_CARD_REFRESH_ATTEMPTS", "12"))
 ESIM_CARD_REFRESH_INTERVAL = float(
     os.environ.get("MDD_ESIM_CARD_REFRESH_INTERVAL", "0.75"))
+ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT = float(
+    os.environ.get("MDD_ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT", "25"))
 ESIM_CARD_CONFIRM_WAIT_SECONDS = float(
     os.environ.get("MDD_ESIM_CARD_CONFIRM_WAIT", "45"))
 ESIM_LINE_RECOVERY_ATTEMPTS = int(
@@ -4410,34 +4412,104 @@ async def _esim_reserve_lpa_busy(name: str, hardware_id: str,
             lock.release()
 
 
-async def _esim_enable_verified(name, iccid, *, aid=None, **kwargs):
+def _esim_bridge_cleanup_blocked(hardware_id: str, metadata: dict) -> bool:
+    if metadata.get("channel_error_code") == "sim_access_cleanup_incomplete":
+        return True
+    observed = (device_state.status().get("devices") or {}).get(hardware_id) or {}
+    recovery = observed.get("bridge_recovery") or {}
+    return recovery.get("error_code") == "sim_access_cleanup_incomplete"
+
+
+async def _esim_enable_verified(name, iccid, *, aid=None, hardware_id="", **kwargs):
     """A failed command may have committed EnableProfile before REFRESH lost the reply."""
     previous_iccid = str((hub.cards.get(name) or {}).get("iccid") or "")
+    before_bridge = ((_device_identities().get(hardware_id)
+                      or _modem_identity_for_reader(name) or {})
+                     if hardware_id else {})
+    before_pid = int(before_bridge.get("bridge_pid") or 0)
+    before_gen = str(before_bridge.get("bridge_generation") or "")
+    started_at = time.time()
     try:
         return await lpa.profile_enable(name, iccid, aid=aid, **kwargs)
     except lpa.LpaError as error:
         # Read the selected SE afresh; neither cached profiles nor AT identity prove this.
         enabled = []
-        for attempt in range(3):
-            if attempt:
-                await asyncio.sleep(ESIM_CARD_REFRESH_INTERVAL)
+        listed_valid = False
+        saw_card_unavailable = False
+
+        async def _probe_enabled():
+            nonlocal enabled, listed_valid, saw_card_unavailable
             try:
                 profiles = await lpa.profile_list(name, aid=aid, timeout=10)
                 if not isinstance(profiles, list) or any(not isinstance(p, dict) for p in profiles):
                     enabled = []
-                    continue
+                    return "invalid"
+                listed_valid = True
                 enabled = [str(p.get("iccid") or "") for p in profiles
                            if p.get("profileState") == "enabled"]
-            except lpa.LpaError:
+                return "listed"
+            except lpa.LpaError as list_error:
                 enabled = []
-            if enabled == [iccid]:
-                log.warning("eSIM enable reply failed; selected SE confirms target enabled category=%s",
-                            lpa.classify_lpa_error(error))
-                if kwargs.get("process_notifications", True):
-                    await lpa.maybe_process_notifications(
-                        name, aid=aid, on_processed=kwargs.get("on_notifications_processed"),
-                        on_status=kwargs.get("on_notification_status"))
+                if lpa.classify_lpa_error(list_error) in {
+                        "card_unavailable", "reader_unavailable", "reader_busy"}:
+                    saw_card_unavailable = True
+                    return "unavailable"
+                return "error"
+
+        async def _confirm_enabled(source: str):
+            log.warning("eSIM enable reply failed; selected SE confirms target enabled "
+                        "source=%s category=%s", source, lpa.classify_lpa_error(error))
+            if kwargs.get("process_notifications", True):
+                await lpa.maybe_process_notifications(
+                    name, aid=aid, on_processed=kwargs.get("on_notifications_processed"),
+                    on_status=kwargs.get("on_notification_status"))
+
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(ESIM_CARD_REFRESH_INTERVAL)
+            outcome = await _probe_enabled()
+            if outcome == "listed" and enabled == [iccid]:
+                await _confirm_enabled("immediate")
                 return
+
+        if hardware_id and saw_card_unavailable and not listed_valid:
+            # An eUICC REFRESH can retire the modem VPCD bridge while committing EnableProfile.
+            # Wait boundedly for the replacement bridge to expose the refreshed card, then prove
+            # the result directly from the selected SE without ever replaying EnableProfile.
+            deadline = time.monotonic() + max(0.0, ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT)
+            while time.monotonic() < deadline:
+                current_meta = (_device_identities().get(hardware_id)
+                                or _modem_identity_for_reader(name) or {})
+                if _esim_bridge_cleanup_blocked(hardware_id, current_meta):
+                    break
+                current_pid = int(current_meta.get("bridge_pid") or 0)
+                current_gen = str(current_meta.get("bridge_generation") or "")
+                same_bridge = ((before_pid and current_pid == before_pid)
+                               or (before_gen and current_gen == before_gen))
+                fresh_bridge = (
+                    not same_bridge
+                    and (bool(current_pid) or bool(current_gen)
+                         or float(current_meta.get("updated_at") or 0) >= started_at)
+                )
+                bridge_ready = (
+                    fresh_bridge
+                    and current_meta.get("channel_status") == "ready"
+                    and int(current_meta.get("channel_allocated") or 0) >= 1
+                    and current_meta.get("iccid_verified") is True
+                    and current_meta.get("iccid_source") == "card"
+                )
+                if bridge_ready:
+                    outcome = await _probe_enabled()
+                    if outcome == "listed" and enabled == [iccid]:
+                        await _confirm_enabled("bridge_refresh")
+                        return
+                    if outcome in {"listed", "error"}:
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(ESIM_CARD_REFRESH_INTERVAL, remaining))
+
         if previous_iccid and previous_iccid != iccid and enabled == [previous_iccid]:
             raise error
         raise HTTPException(409, {
@@ -11619,7 +11691,8 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
             async def enable_profile():
                 return await _esim_run(
                     name, idx, _esim_enable_verified(
-                        name, iccid, aid=se.get("aid"), process_notifications=False),
+                        name, iccid, aid=se.get("aid"), hardware_id=hardware_id,
+                        process_notifications=False),
                     keep_busy=True, profile_iccid=iccid)
 
             try:

@@ -2,6 +2,13 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [1.14.0-vmware.3] - 2026-11-28
+
+### Fixed
+- 修复模块 eSIM 切卡触发 eUICC REFRESH 后，VPCD 卡桥因旧逻辑通道失效退出码 `76`（`sim_access_cleanup_incomplete`）导致自动重建被永久阻断的问题；卡桥清理前直读实卡 `EF_ICCID` 确认新卡身份后按 `card_identity_changed` 干净退役，不向新卡关闭旧通道，同卡或不可读关闭失败继续保持 fail-closed。
+- 编排器空闲休眠期间及时感知已退出卡桥，并在核实 `card_identity_changed` 干净退役后免去 15 秒崩溃退避立即重建新桥接（保留短窗口防抖）。
+- 控制面 `_esim_enable_verified` 在模块切卡遇到 REFRESH 丢应答与 VPCD 暂不可用时，有界等待新桥接就绪并直接向所选 SE 实读核验目标配置状态（不重放 `EnableProfile`），消除飞行模式切卡误报 `409 Conflict`。
+
 ## [1.14.0-vmware.2] - 2026-11-11
 
 ### Fixed

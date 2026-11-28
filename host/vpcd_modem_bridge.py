@@ -68,6 +68,8 @@ SIM_ACCESS_CLEANUP_EXIT = 76
 BRIDGE_RECOVERY_WINDOW = 3600.0
 BRIDGE_RECOVERY_ATTEMPTS = 3
 BRIDGE_WORKER_STOP_SECONDS = 15.0
+SHUTDOWN_IDENTITY_PROBE_SECONDS = 10.0
+SHUTDOWN_IDENTITY_PROBE_INTERVAL = 0.5
 
 
 class SIMAccessHealth:
@@ -893,6 +895,7 @@ def serve_slot(arbiter, host, port, slot, atr, debug, stopping=None):
             # A failed close/reopen leaves the slot unusable. Exiting this worker makes the
             # bridge supervisor retire the generation instead of publishing a false 9000.
             print("[bridge] slot %d channel reset failed; retiring bridge" % slot, flush=True)
+            stopping.set()
             return
         except (ConnectionRefusedError, ConnectionResetError, OSError) as exc:
             # Repeating an unchanged reason says nothing the first line did not, so only a
@@ -927,6 +930,32 @@ def write_metadata(path, data):
         handle.write("\n")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
+
+
+def probe_identity_change_on_shutdown(card, initial_verified_iccid, *,
+                                      timeout=SHUTDOWN_IDENTITY_PROBE_SECONDS,
+                                      interval=SHUTDOWN_IDENTITY_PROBE_INTERVAL):
+    """Confirm whether a verified card switched identity before closing old channels.
+
+    During an eSIM EnableProfile REFRESH, the eUICC resets its session and invalidates the
+    logical channels owned by the retiring bridge. Checking EF_ICCID directly from the card
+    (never the baseband cache) proves a genuine identity transition without sending CLOSE
+    to the new profile, while keeping unverified or same-card cleanup failures fail-closed.
+    """
+    if not initial_verified_iccid or not hasattr(card, "_iccid_from_card"):
+        return ""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            observed = card._iccid_from_card()
+        except (ModemError, OSError):
+            observed = ""
+        if isinstance(observed, str) and observed:
+            return observed
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        time.sleep(min(max(0.0, float(interval)), remaining))
 
 
 def retain_hardware_identity(previous, observed):
@@ -1025,6 +1054,8 @@ def main():
     card = (ModemManagerCard(args.modemmanager, debug=args.debug)
             if args.modemmanager else ModemCard(args.modem, debug=args.debug))
     identity = card.identity()
+    initial_verified_iccid = (str(identity.get("iccid") or "")
+                              if identity.get("iccid_verified") is True else "")
     with open(f"/proc/{os.getpid()}/stat", encoding="ascii") as handle:
         bridge_start = handle.read().rsplit(")", 1)[1].split()[19]
     static_metadata = {
@@ -1104,7 +1135,7 @@ def main():
     try:
         while (not stopping.is_set() and not card.access_health.failed.is_set()
                and all(thread.is_alive() for thread in threads)):
-            time.sleep(1)
+            stopping.wait(1)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1133,6 +1164,21 @@ def main():
         # A raw SIGTERM used to leak all three channels until the next modem reset.
         # A newly proved physical card cannot inherit the old card's channel ownership.
         # Its baseband may already own those numbers, so do not CLOSE old-generation slots.
+        if retirement.get("channel_error") != "card_identity_changed" and initial_verified_iccid:
+            observed_iccid = probe_identity_change_on_shutdown(card, initial_verified_iccid)
+            if observed_iccid and observed_iccid != initial_verified_iccid:
+                changed = logical_channel_metadata(
+                    [], args.slots, "error", "card_identity_changed")
+                retirement.update({
+                    **changed,
+                    **retain_hardware_identity(identity, {
+                        "iccid": observed_iccid,
+                        "iccid_verified": True,
+                        "iccid_source": "card",
+                    }),
+                })
+                print("[bridge] card identity changed before cleanup; "
+                      "retiring bridge without closing old channels", flush=True)
         if retirement.get("channel_error") == "card_identity_changed":
             write_metadata(args.metadata_file, {**static_metadata, **identity, **retirement,
                                                 "updated_at": int(time.time())})
