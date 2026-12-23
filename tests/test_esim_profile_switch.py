@@ -923,7 +923,9 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(main, "_match_instance_by_iccid", return_value=target))
         self.enterContext(patch.object(main, "_refresh_instance_reader_binding", return_value=target))
         self.enterContext(patch.object(main, "_esim_refresh_modem_readers", new=AsyncMock(
-            return_value=({"iccid": "profile-target"}, [name]))))
+            return_value=({"present": True, "iccid": "profile-target"}, [name]))))
+        self.enterContext(patch.object(main, "_esim_wait_notification_reader", new=AsyncMock()))
+        self.enterContext(patch.object(main.lpa, "auto_process_notifications", return_value=False))
         self.enterContext(patch.object(main.egress, "publish"))
         self.enterContext(patch.object(main.network_operations, "reset"))
         self.enterContext(patch.object(main.hub, "broadcast", new=AsyncMock()))

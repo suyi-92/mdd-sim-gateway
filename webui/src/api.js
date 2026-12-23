@@ -370,23 +370,15 @@ export const api = {
     readerBody(readerOrIndex, seq == null ? {} : { seq }),
   ),
   esimNotificationsProcess: (body) => j('POST', '/api/esim/notifications/process', body || {}),
-  esimRemoveNotification: (seq, readerOrBody) => {
-    if (readerOrBody && typeof readerOrBody === 'object') {
-      const q = readerQuery(readerOrBody.reader ?? readerOrBody.reader_index)
-      if (readerOrBody.se_id || readerOrBody.seId) q.set('se_id', readerOrBody.se_id || readerOrBody.seId)
-      if (readerOrBody.aid) q.set('aid', readerOrBody.aid)
-      return j('DELETE', `/api/esim/notifications/${seq}?${q}`)
-    }
-    return j(
-      'DELETE',
-      `/api/esim/notifications/${seq}?${readerQuery(readerOrBody)}`,
-    )
-  },
+  esimRemoveNotification: (seq, readerOrBody) => api.esimNotificationRemove(seq, readerOrBody),
   esimNotificationRemove: (seq, readerOrBody) => {
     if (readerOrBody && typeof readerOrBody === 'object') {
       const q = readerQuery(readerOrBody.reader ?? readerOrBody.reader_index)
       if (readerOrBody.se_id || readerOrBody.seId) q.set('se_id', readerOrBody.se_id || readerOrBody.seId)
       if (readerOrBody.aid) q.set('aid', readerOrBody.aid)
+      for (const key of ['resume_line_id', 'expected_iccid', 'expected_generation']) {
+        if (readerOrBody[key] != null) q.set(key, readerOrBody[key])
+      }
       return j('DELETE', `/api/esim/notifications/${seq}?${q}`)
     }
     return j(

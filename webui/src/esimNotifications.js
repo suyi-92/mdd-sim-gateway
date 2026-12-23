@@ -5,6 +5,24 @@ export function newerNotificationStatus(current, incoming) {
   return Number(current?.updated_at || 0) > Number(incoming.updated_at || 0) ? current : incoming
 }
 
+export function applyNotificationChange(ses, { se_id, seq, updated_at }) {
+  return ses.map(se => {
+    if (se_id && String(se.id) !== String(se_id)) return se
+    if (updated_at && updated_at < se.notifications_checked_at) return se
+    const current = se.notifications || []
+    const notifications = seq == null ? [] : current.filter(
+      item => String(item.seqNumber ?? item.seq) !== String(seq))
+    if (seq != null && current.length === notifications.length) return se
+    const pending = new Set(notifications.map(item => String(item?.iccid || '').trim()))
+    if (pending.has('')) return { ...se, notifications }
+    const empty = { state: 'empty', stage: 'notification_list', updated_at }
+    return { ...se, notifications, profiles: (se.profiles || []).map(profile =>
+      pending.has(String(profile.iccid || '').trim()) ? profile : {
+        ...profile, notification_status: newerNotificationStatus(profile.notification_status, empty),
+      }) }
+  })
+}
+
 // Cache reads never touch the eUICC. Merge only outcomes for an already displayed
 // eUICC/SE/profile; keep the live notification list and local operation drafts.
 export function mergeNotificationSnapshot(ses, snapshot) {

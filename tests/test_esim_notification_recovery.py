@@ -52,6 +52,49 @@ class NotificationCacheTests(unittest.IsolatedAsyncioTestCase):
         status = main._esim_cache_for_iccid('fixture-card')['ses'][0]['profiles'][0]['notification_status']
         self.assertEqual(status['state'], 'failed')
 
+    def test_timeout_exempts_only_deliberately_deferred_pending_notifications(self):
+        for state, reason, deferred in [
+            ('pending', 'flight_mode', True), ('pending', 'baseband_initialization', True),
+            ('pending', '', False), ('pending', 'reader_busy', False),
+            ('processing', 'flight_mode', False), ('processing', 'baseband_initialization', False),
+        ]:
+            with self.subTest(state=state, reason=reason):
+                old = {'state': state, 'reason_code': reason, 'updated_at': main.time.time() - 181}
+                main._esim_cache_update_profile('fixture-card', notification_status=old)
+                main._esim_cache_update_profile('other-card', state='disabled')
+                stored = main._esim_cache_for_iccid('fixture-card')['ses'][0]['profiles'][0]
+                self.assertEqual(stored['notification_status'], old if deferred else {
+                    **old, 'state': 'failed', 'reason_code': 'notification_timeout'})
+
+    def test_live_list_clears_only_profiles_without_pending_or_newer_work(self):
+        profiles = [{'iccid': name} for name in ['fixture-card', 'fixture-pending', 'fixture-newer']]
+        se = {'id': 'one', 'eid': 'fixture-euicc', 'profiles': profiles}
+        main._esim_cache_store([se], '')
+        failed = {'state': 'failed', 'reason_code': 'notification_timeout', 'updated_at': 100}
+        for profile, updated in zip(profiles, [100, 99, 101]):
+            main._esim_cache_update_profile(
+                profile['iccid'], notification_status={**failed, 'updated_at': updated})
+        profiles[1]['iccid'] = 'fixture-pending '
+        se.update(notifications_loaded=True, notifications_checked_at=100,
+                  notifications=[{'iccid': ' fixture-pending '}, {'iccid': 'fixture-pending'}])
+        main._esim_cache_store([se], '')
+        self.assertEqual(profiles[0]['notification_status'], {
+            'state': 'empty', 'stage': 'notification_list', 'updated_at': 100})
+        self.assertEqual(profiles[1]['notification_status'], {**failed, 'updated_at': 99})
+        self.assertEqual(profiles[2]['notification_status'], {**failed, 'updated_at': 101})
+        self.assertEqual(main._esim_cache_for_iccid('fixture-card')['ses'][0]['profiles'], profiles)
+
+    def test_unattributed_entry_prevents_clearing_even_in_a_mixed_list(self):
+        failed = {'state': 'failed', 'updated_at': 100}
+        main._esim_cache_update_profile('fixture-card', notification_status=failed)
+        for unknown in [None, 'invalid', {}, {'iccid': '  '}]:
+            with self.subTest(unknown=unknown):
+                se = {'id': 'one', 'eid': 'fixture-euicc', 'profiles': [{'iccid': 'fixture-card'}],
+                      'notifications_loaded': True, 'notifications_checked_at': 101,
+                      'notifications': [{'iccid': 'fixture-pending'}, unknown]}
+                main._esim_cache_store([se], '')
+                self.assertEqual(se['profiles'][0]['notification_status'], failed)
+
     async def test_only_a_confirmed_empty_live_list_replaces_an_old_failure(self):
         for loaded, notes, expected in [(False, [], 'failed'),
                                         (True, [{'seqNumber': 1}], 'failed'),
@@ -119,7 +162,7 @@ class SwitchOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.detail['code'], 'card_identity_unconfirmed')
         self.assertEqual(main.hub.lpa_busy, {})
 
-    async def test_enable_rebuild_notify_verify_in_that_order_before_line_start(self):
+    async def test_flight_mode_enable_rebuild_notify_verify_in_that_order_before_line_start(self):
         name = 'VoWiFi Modem modem-a 00 00'
         order = []
         target = {'id': 'new', 'iccid': 'fixture-card', 'enabled': False}
@@ -127,11 +170,14 @@ class SwitchOrderingTests(unittest.IsolatedAsyncioTestCase):
         async def lpac(*args, **kwargs):
             order.append(args[:2])
             self.assertTrue(main.hub.lpa_busy[name])
+            if args[:2] == ('notification', 'process'):
+                self.assertIn('-a', args)
+                self.assertIn('-r', args)
             return main.lpa.LpaResult(data={})
         async def bridge(*args, uim_reset):
             self.assertFalse(uim_reset)
             order.append('bridge')
-            return {'state': 'channels_ready'}
+            return {'state': 'channels_ready', 'cellular_recovery': {'state': 'waiting_flight_mode'}}
         async def ready(*args):
             order.append('reader_ready')
         async def verify(*args):
@@ -182,14 +228,14 @@ class SwitchOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['notification_status']['state'], 'processed')
         self.assertEqual(result['recovery_skipped'], 'vowifi_disabled')
 
-    async def test_flight_mode_defers_notification_without_waiting_for_lpac_timeout(self):
+    async def test_unready_flight_bridge_or_initializing_baseband_defers_without_card_access(self):
         name = 'VoWiFi Modem modem-a 00 00'
         target = {'id': 'line-1', 'iccid': 'fixture-card', 'enabled': False}
-        bridge = {'state': 'channels_ready', 'request_id': 'request',
-                  'cellular_recovery': {'state': 'waiting_flight_mode'}}
+        bridge = {'request_id': 'request'}
         deferred = AsyncMock(side_effect=lambda status: status)
         notify = AsyncMock()
         with patch.object(main, '_esim_restart_modem_bridge', new=AsyncMock(return_value=bridge)), \
+                patch.object(main, '_esim_wait_notification_reader', new=AsyncMock()) as wait, \
                 patch.object(main, '_esim_refresh_modem_readers', new=AsyncMock(
                     return_value=({'present': True, 'iccid': 'fixture-card'}, [name]))), \
                 patch.object(main, '_match_instance_by_iccid', return_value=target), \
@@ -199,14 +245,18 @@ class SwitchOrderingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.egress, 'publish'), \
                 patch.object(main.hub, 'cards', {name: {'present': True}}), \
                 patch.object(main, '_update_esim_recovery', new=AsyncMock()):
-            result = await main._esim_recover_profile_switch(
-                name, 'modem-a', 'fixture-card', after_bridge=notify,
-                recovery_task_id='task', on_notification_deferred=deferred)
-
+            for host, state, reason in [('waiting_flight_mode', 'starting', 'flight_mode'),
+                                        ('waiting_baseband', 'channels_ready', 'baseband_initialization')]:
+                with self.subTest(host=host):
+                    bridge.update(state=state, cellular_recovery={'state': host})
+                    result = await main._esim_recover_profile_switch(
+                        name, 'modem-a', 'fixture-card', after_bridge=notify,
+                        recovery_task_id='task', on_notification_deferred=deferred)
+                    self.assertEqual(deferred.await_args.args[0]['reason_code'], reason)
+                    self.assertEqual(result['notification_status']['state'], 'pending')
+        wait.assert_not_awaited()
         notify.assert_not_awaited()
-        deferred.assert_awaited_once()
-        self.assertEqual(deferred.await_args.args[0]['reason_code'], 'flight_mode')
-        self.assertEqual(result['notification_status']['state'], 'pending')
+        self.assertEqual(deferred.await_count, 2)
 
 
 class VerifiedHandoffTests(unittest.IsolatedAsyncioTestCase):
@@ -356,6 +406,7 @@ class PhysicalCardSerializationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(0 < call.args[1] <= 3 for call in read.call_args_list))
 
     async def test_unavailable_or_wrong_card_never_reaches_notification_delivery(self):
+        bridge = {'state': 'channels_ready', 'cellular_recovery': {'state': 'waiting_flight_mode'}}
         for value in ['old-card', '', RuntimeError('not ready')]:
             with self.subTest(value=str(value)), \
                     patch.object(main.sim, 'list_readers', return_value=self.names), \
@@ -363,10 +414,11 @@ class PhysicalCardSerializationTests(unittest.IsolatedAsyncioTestCase):
                                  return_value=value), \
                     patch.object(main.asyncio, 'sleep', new=AsyncMock()), \
                     patch.object(main, 'ESIM_CARD_REFRESH_ATTEMPTS', 2), \
-                    patch.object(main, '_esim_restart_modem_bridge', new=AsyncMock(return_value={})), \
+                    patch.object(main, '_esim_restart_modem_bridge', new=AsyncMock(return_value=bridge)), \
                     patch.object(main, '_esim_refresh_modem_readers', new=AsyncMock()) as verify:
                 notify = AsyncMock()
-                with self.assertRaises(main.HTTPException):
+                with self.assertRaises(main.HTTPException) as caught:
                     await main._esim_recover_profile_switch(self.names[1], 'modem-a', 'target-card', after_bridge=notify)
+                self.assertEqual(caught.exception.detail['code'], 'slot_identity_unconfirmed')
                 notify.assert_not_awaited()
                 verify.assert_not_awaited()

@@ -5162,8 +5162,10 @@ async def _esim_recover_profile_switch(name: str, hardware_id: str, iccid: str,
             bridge_request_id=str(bridge.get("request_id") or ""),
             error_code=str(cellular_recovery.get("error_code") or ""))
     host_state = str(cellular_recovery.get("state") or "")
-    defer_notification = bool(cellular_recovery) and host_state in {
-        "waiting_flight_mode", "waiting_baseband"}
+    bridge_ready = str(bridge.get("state") or "") == "channels_ready"
+    # lpac uses the host network. A verified card bridge can deliver with RF off.
+    defer_notification = host_state == "waiting_baseband" or (
+        host_state == "waiting_flight_mode" and not bridge_ready)
     if after_bridge and not defer_notification:
         async with hub.reader_lock(name):
             await _esim_wait_notification_reader(name, iccid)
@@ -11182,6 +11184,9 @@ def _esim_cache_load() -> dict:
             for se in entry.get("ses") or []:
                 for profile in se.get("profiles") or []:
                     status = profile.get("notification_status") or {}
+                    if (status.get("state") == "pending"
+                            and status.get("reason_code") in {"flight_mode", "baseband_initialization"}):
+                        continue
                     if (status.get("state") in {"pending", "processing"}
                             and time.time() - float(status.get("updated_at") or 0) > 180):
                         # A restarted Control cannot leave an old attempt spinning forever.
@@ -11220,7 +11225,7 @@ def _esim_cache_store(ses: list, imei: str):
     checked_at = time.time()
     # A live profile-list read has no delivery status. Retain the independently
     # confirmed outcome for the same eUICC/SE/profile, including in this response.
-    previous = {(str(se.get("id") or ""), p.get("iccid")): p.get("notification_status")
+    previous = {(str(se.get("id") or ""), str(p.get("iccid") or "").strip()): p.get("notification_status")
                 for se in (data.get(eid) or {}).get("ses") or []
                 for p in se.get("profiles") or []}
     previous_recovery = {
@@ -11236,16 +11241,20 @@ def _esim_cache_store(ses: list, imei: str):
         for se in (data.get(eid) or {}).get("ses") or []
         for p in se.get("profiles") or []}
     for se in ses:
+        notification_checked_at = float(se.get("notifications_checked_at") or 0)
+        pending_iccids = None
+        if se.get("notifications_loaded") is True and notification_checked_at > 0:
+            notes = se.get("notifications") or []
+            # One unattributed entry could belong to any profile on this SE.
+            if all(isinstance(item, dict) and str(item.get("iccid") or "").strip() for item in notes):
+                pending_iccids = {str(item["iccid"]).strip() for item in notes}
         for profile in se.get("profiles") or []:
             profile["local_label"] = previous_labels.get(
                 (str(se.get("eid") or ""), str(se.get("id") or ""), profile.get("iccid")), "")
-            status = previous.get((str(se.get("id") or ""), profile.get("iccid")))
-            notification_checked_at = float(se.get("notifications_checked_at") or 0)
-            if (se.get("notifications_loaded") is True and se.get("notifications") == []
-                    and notification_checked_at > 0
+            iccid = str(profile.get("iccid") or "").strip()
+            status = previous.get((str(se.get("id") or ""), iccid))
+            if (pending_iccids is not None and iccid not in pending_iccids
                     and notification_checked_at >= float((status or {}).get("updated_at") or 0)):
-                # A successful empty notification-list read is current evidence. A
-                # failed/unsupported read also returns [], but must not clear a warning.
                 # Keep a timestamped empty result so late events cannot resurrect it.
                 profile["notification_status"] = {
                     "state": "empty", "stage": "notification_list",
@@ -11466,7 +11475,7 @@ async def _esim_notifications_changed(
     *,
     event: str = "processed",
     generation: int | None = None,
-) -> None:
+) -> float:
     """Update the server cache and remove the same notification from open browser views."""
     if generation is None:
         generation = (hub.cards.get(reader) or {}).get("generation")
@@ -11477,6 +11486,7 @@ async def _esim_notifications_changed(
     if seq is not None:
         payload["seq"] = int(seq)
     await hub.broadcast(payload)
+    return payload["updated_at"]
 
 
 def _esim_notifications_processed_callback(
@@ -11566,58 +11576,71 @@ async def api_esim_chip_cached(reader_index: int = 0, reader: str | None = None)
             "ts": entry.get("ts") or 0}
 
 
-@app.post("/api/esim/chip/read")
-async def api_esim_read(body: dict):
-    """An accepted read/recovery belongs to the server, even after browser navigation."""
-    async def job():
-        name, idx = await asyncio.to_thread(
-            _esim_resolve_reader, body.get("reader_index", 0), body.get("reader"))
-        switch_key, hardware_id = _esim_switch_identity(name)
-        if hub.esim_switch_lock(switch_key).locked():
+async def _esim_with_maintenance(name, idx, body, operation):
+    switch_key, hardware_id = _esim_switch_identity(name)
+    lock = hub.esim_switch_lock(switch_key)
+    if lock.locked():
+        raise HTTPException(409, "an eSIM operation is already running on this device")
+    async with lock:
+        names = _esim_modem_reader_names(name, hardware_id) if hardware_id else [name]
+        if any(hub.lpa_busy.get(reader) for reader in names):
             raise HTTPException(409, "an eSIM operation is already running on this device")
-        async with hub.esim_switch_lock(switch_key):
-            names = _esim_modem_reader_names(name, hardware_id) if hardware_id else [name]
-            if any(hub.lpa_busy.get(reader) for reader in names):
-                raise HTTPException(409, "an eSIM operation is already running on this device")
-            maintenance = {}
-            for reader in names:
-                hub.lpa_busy[reader] = True
-            cancelled = False
-            error = None
-            try:
-                await _esim_await_owned(_esim_pause_for_operation(name, idx, names, body, maintenance))
-                maintenance["mark_pending"] = True
-                payload = await _esim_await_owned(
-                    _esim_run(name, idx, lpa.load_all_ses(name, idx), keep_busy=True))
-                ses = payload.get("ses") or []
-                await asyncio.to_thread(_esim_cache_store, ses, _esim_imei_for_reader(name))
-                if not maintenance.get("stopped"):
-                    info = await _esim_await_owned(_esim_refresh_card(name, idx, auto_start=False))
-                    maintenance["identity_ready"] = info.get("identity_state") == "confirmed"
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            except Exception as exc:
-                error = exc
-            finally:
-                recovery = await _esim_await_owned(
-                    _esim_finish_operation(maintenance, names, cancelled=cancelled))
-            if error:
-                if isinstance(error, HTTPException):
-                    detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
-                    error.detail = {**detail, "line_recovery": recovery,
-                                    "generation": (hub.cards.get(name) or {}).get("generation")}
-                raise error
-            return {"ok": True, "ses": ses, "imei": _esim_imei_for_reader(name),
-                    "generation": (hub.cards.get(name) or {}).get("generation"),
-                    "line_recovery": recovery}
+        maintenance = {}
+        for reader in names:
+            hub.lpa_busy[reader] = True
+        cancelled = False
+        error = None
+        try:
+            await _esim_await_owned(_esim_pause_for_operation(name, idx, names, body, maintenance))
+            result = await operation(maintenance)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except HTTPException as exc:
+            error = exc
+        finally:
+            recovery = await _esim_await_owned(
+                _esim_finish_operation(maintenance, names, cancelled=cancelled))
+        outcome = {"line_recovery": recovery,
+                   "generation": (hub.cards.get(name) or {}).get("generation")}
+        if error:
+            detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
+            error.detail = {**detail, **outcome}
+            raise error
+        return {**result, **outcome}
 
-    task = asyncio.create_task(job())
+
+async def _esim_server_owned(coro):
+    task = asyncio.create_task(coro)
     esim_download_tasks.add(task)
     task.add_done_callback(esim_download_tasks.discard)
     # Retain both task ownership and exceptions when the HTTP client disconnects.
     task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
     return await asyncio.shield(task)
+
+
+async def _esim_read_operation(body: dict):
+    name, idx = await asyncio.to_thread(
+        _esim_resolve_reader, body.get("reader_index", 0), body.get("reader"))
+
+    async def read(maintenance):
+        maintenance["mark_pending"] = True
+        payload = await _esim_await_owned(
+            _esim_run(name, idx, lpa.load_all_ses(name, idx), keep_busy=True))
+        ses = payload.get("ses") or []
+        await asyncio.to_thread(_esim_cache_store, ses, _esim_imei_for_reader(name))
+        if not maintenance.get("stopped"):
+            info = await _esim_await_owned(_esim_refresh_card(name, idx, auto_start=False))
+            maintenance["identity_ready"] = info.get("identity_state") == "confirmed"
+        return {"ok": True, "ses": ses}
+
+    result = await _esim_with_maintenance(name, idx, body, read)
+    return {**result, "imei": _esim_imei_for_reader(name)}
+
+
+@app.post("/api/esim/chip/read")
+async def api_esim_read(body: dict):
+    return await _esim_server_owned(_esim_read_operation(body))
 
 
 @app.get("/api/esim/chip")
@@ -11874,7 +11897,7 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
             else:
                 await _esim_profile_event(name, iccid, "line_disabled", profile_state="enabled")
             return {"ok": True, "iccid": iccid, "se_id": se["id"],
-                    "notification_status": notification_status,
+                    "notification_status": recovery.get("notification_status") or notification_status,
                     "card": recovery["card"], "recovery": {
                         "instance_id": recovery["instance_id"],
                         "readers": recovery["readers"],
@@ -12250,44 +12273,62 @@ async def api_esim_notifications(reader_index: int = 0, reader: str | None = Non
     }
 
 
-@app.post("/api/esim/notifications/process")
-async def api_esim_notifications_process(body: dict | None = None):
-    body = body or {}
+async def _esim_notification_operation(body, *, remove_only=False):
     name, idx = await asyncio.to_thread(
         _esim_resolve_reader, body.get("reader_index", 0), body.get("reader"))
-    se = await _esim_resolve_se_owned(
-        name, idx, body.get("se_id") or body.get("seId"), body.get("aid"),
-        require=True)
-    seq = body.get("seq")
-    remove = bool(body.get("remove", True))
-    notification_cache_iccid = str((hub.cards.get(name) or {}).get("iccid") or "")
-    if seq is None:
-        coro = lpa.notification_process(
-            name, all_notifications=True, autoremove=remove, aid=se.get("aid"))
+    seq = int(body["seq"]) if body.get("seq") is not None else None
+    remove = remove_only or bool(body.get("remove", True))
+    expected_iccid = body.get("expected_iccid") if body.get("resume_line_id") else None
+    notification_cache_iccid = str(expected_iccid or (hub.cards.get(name) or {}).get("iccid") or "")
+
+    async def run(maintenance=None):
+        reserved = maintenance is not None
+        se = await _esim_resolve_se_owned(
+            name, idx, body.get("se_id") or body.get("seId"), body.get("aid"),
+            require=True, switch_locked=reserved)
+        if reserved:
+            maintenance["mark_pending"] = True
+        if remove_only:
+            coro = lpa.notification_remove(name, seq, aid=se.get("aid"))
+        elif seq is None:
+            coro = lpa.notification_process(
+                name, all_notifications=True, autoremove=remove, aid=se.get("aid"))
+        else:
+            coro = lpa.notification_process(name, seq, autoremove=remove, aid=se.get("aid"))
+        await _esim_await_owned(_esim_run(name, idx, coro, keep_busy=reserved))
+        return {"ok": True, "se_id": se["id"]}
+
+    if body.get("resume_line_id"):
+        result = await _esim_with_maintenance(name, idx, body, run)
     else:
-        coro = lpa.notification_process(
-            name, int(seq), autoremove=remove, aid=se.get("aid"))
-    await _esim_run(name, idx, coro)
+        result = await run()
+        result.update(line_recovery="not_needed", generation=(hub.cards.get(name) or {}).get("generation"))
+    if seq is not None:
+        result["seq"] = seq
     if remove:
-        await _esim_notifications_changed(
-            name, notification_cache_iccid, se.get("id"),
-            None if seq is None else int(seq))
-    return {"ok": True, "se_id": se["id"]}
+        result["updated_at"] = await _esim_notifications_changed(
+            name, notification_cache_iccid, result["se_id"], seq,
+            event="removed" if remove_only else "processed", generation=result["generation"])
+    return result
+
+
+@app.post("/api/esim/notifications/process")
+async def api_esim_notifications_process(body: dict | None = None):
+    return await _esim_server_owned(_esim_notification_operation(body or {}))
 
 
 @app.delete("/api/esim/notifications/{seq}")
 async def api_esim_notification_remove(
     seq: int, reader_index: int = 0, reader: str | None = None,
     se_id: str | None = None, aid: str | None = None,
+    resume_line_id: str | None = None, expected_iccid: str | None = None,
+    expected_generation: int | None = None,
 ):
-    name, idx = await asyncio.to_thread(_esim_resolve_reader, reader_index, reader)
-    se = await _esim_resolve_se_owned(
-        name, idx, se_id, aid, require=True)
-    notification_cache_iccid = str((hub.cards.get(name) or {}).get("iccid") or "")
-    await _esim_run(name, idx, lpa.notification_remove(name, seq, aid=se.get("aid")))
-    await _esim_notifications_changed(
-        name, notification_cache_iccid, se.get("id"), seq, event="removed")
-    return {"ok": True, "seq": seq, "se_id": se["id"]}
+    return await _esim_server_owned(_esim_notification_operation({
+        "seq": seq, "reader": reader, "reader_index": reader_index, "se_id": se_id, "aid": aid,
+        "resume_line_id": resume_line_id, "expected_iccid": expected_iccid,
+        "expected_generation": expected_generation,
+    }, remove_only=True))
 
 
 # ----------------------------- WebSocket -----------------------------

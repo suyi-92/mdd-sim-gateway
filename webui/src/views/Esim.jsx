@@ -3,11 +3,11 @@ import { api } from '../api.js'
 import { deviceTitle } from '../deviceNames.js'
 import { newerEsimRecovery, profileRecoveryStatus, waitForEsimLine } from '../esimRecovery.js'
 import { isEsimRecoverySuperseded } from '../cellularPresentation.js'
-import { mergeNotificationSnapshot, newerNotificationStatus, notificationReaderFailureRecovered } from '../esimNotifications.js'
+import { applyNotificationChange, mergeNotificationSnapshot, newerNotificationStatus, notificationReaderFailureRecovered } from '../esimNotifications.js'
 import { boundedRead } from '../pollRequest.js'
 import { esimErrorMessage, profileOperationFeedback } from '../esimErrors.js'
 import { acceptDownloadEvent, canDismissDownload, dismissDownload, isDownloadDismissed, shouldAutoDismissDownload } from '../esimDownloadFeedback.js'
-import { canRetainEsimView, esimText } from '../esimViewState.js'
+import { acceptsEsimReadResult, canRetainEsimRead, canRetainEsimView, esimReadOwner, esimText, matchesLiveEsimRead } from '../esimViewState.js'
 import { useI18n } from '../i18n.jsx'
 
 const DOWNLOAD_STEPS = [
@@ -75,7 +75,7 @@ function isNonEuiccError(msg) {
 function notificationFeedback(status, t) {
   if (['pending', 'processing'].includes(status?.state)) {
     if (status.reason_code === 'flight_mode') {
-      return t('Flight mode is on; turn it off to process the eSIM notification.')
+      return t('The eSIM notification is pending. Click Load when the card bridge is ready.')
     }
     if (status.reason_code === 'baseband_initialization') {
       return t('Waiting for the modem to finish initialization before processing the eSIM notification.')
@@ -618,6 +618,8 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   const [busyOp, setBusyOp] = useState('')
   const [profileSwitch, setProfileSwitch] = useState(null) // { iccid, phase }
   const viewOwner = useRef(null)
+  const readRequest = useRef(null)
+  const liveReadOwner = useRef(null)
   const switchRequest = useRef(null)
   const [cachePending, setCachePending] = useState(false)
   const [cacheRevision, setCacheRevision] = useState(0)
@@ -643,8 +645,6 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   }, [present, reader, retainedView])
 
   const selectedCard = liveCard
-  const cardNow = useRef(null)
-  cardNow.current = selectedCard
   const selectedDevice = devices.find((device) => (
     String(device.id || '') === String(selectedCard?.hardware_id || (retainedView && viewOwner.current?.hardwareId) || '')
   ))
@@ -659,8 +659,8 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       profileIds: list.flatMap(se => (se.profiles || []).map(p => p.iccid)),
     }
   }, [])
-  const identityKey = JSON.stringify([reader, selectedCard?.iccid,
-    selectedCard?.generation])
+  const identityKey = JSON.stringify([reader, selectedCard?.iccid, selectedCard?.generation,
+    selectedCard?.hardware_id, selectedDevice?.hardware_generation, selectedDevice?.present === false])
   const session = useRef({ key: identityKey, serial: 0, mounted: true })
   if (session.current.key !== identityKey) {
     session.current = { key: identityKey, serial: session.current.serial + 1, mounted: true }
@@ -728,6 +728,9 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   const downloadActive = !!dl && !dl.done && !dl.error
   const switchActive = ['switching', 'recovering', 'notifying', 'starting', 'retrying'].includes(profileSwitch?.phase)
     || dl?.lineRecovery === 'recovering'
+  const profileActionsBlocked = !liveCard || cachePending || loading || downloadActive
+    || ((cachedAt > 0 || !loaded) && ['pending', 'reading', 'failed'].includes(selectedCard?.identity_state))
+  const notificationActionsBlocked = !!busyOp || switchActive || profileActionsBlocked
   const targetProfile = profiles.find(p => p.iccid === profileSwitch?.iccid)
   const targetLabel = targetProfile ? esimText(targetProfile.local_label) || profileDisplayName(targetProfile) : ''
 
@@ -749,6 +752,12 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   }, [])
 
   useEffect(() => {
+    const retainedRead = canRetainEsimRead(readRequest.current, viewNow.current)
+    const matchedLiveRead = matchesLiveEsimRead(liveReadOwner.current, viewNow.current)
+    if (retainedRead || matchedLiveRead) return
+    if (readRequest.current) setBusyOp('')
+    readRequest.current = null
+    liveReadOwner.current = null
     const retainedNickname = canRetainEsimView(
       nicknameRequest.current, reader, selectedCard, devices)
     if (nicknameRequest.current && !retainedNickname) {
@@ -765,6 +774,8 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       setProfileSwitch(null)
       switchRequest.current = null
       viewOwner.current = null
+    } else {
+      setSes(list => list.map(se => ({ ...se, notifications: [], notifications_loaded: false })))
     }
     setLoaded(false)
     setCachedAt(0)
@@ -774,7 +785,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       setRenameStatus(null)
     }
     setCachePending(true)
-  }, [identityKey, selectedDevice?.hardware_generation])
+  }, [identityKey])
 
   // Download jobs are owned by Control, not this page or WebSocket connection. Rehydrate the
   // safe snapshot after navigation/reload and poll while active so a missed WS completion is
@@ -825,14 +836,16 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   // server-side by the inserted card's ICCID) so switching profiles does not force a
   // stop-line read first — and the cache works from any browser.
   useEffect(() => {
-    if (!pageVisible || loading || !reader || (loaded && !cachePending)) return
+    if (!pageVisible || loading || !reader || (loaded && !cachePending) || readRequest.current) return
     let cancelled = false, timer
     const owner = session.current
+    const serial = requestSerial.current
     const poll = async () => {
       try {
         const r = await boundedRead(signal => api.esimChipCached(reader, undefined, signal))
-        if (cancelled || owner !== session.current || !owner.mounted) return
-        if (r?.cached && (r.generation == null || r.generation === cardNow.current?.generation)) {
+        if (cancelled || owner !== session.current || !owner.mounted || serial !== requestSerial.current
+            || readRequest.current || liveReadOwner.current) return
+        if (r?.cached && (r.generation == null || r.generation === viewNow.current.card?.generation)) {
           const list = r.ses || []
           rememberView(list)
           setSes(list)
@@ -842,7 +855,9 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
           return
         }
       } catch { /* Reader recovery can temporarily make this cache unavailable. */ }
-      if (!cancelled && owner === session.current && owner.mounted) timer = setTimeout(poll, 2000)
+      if (!cancelled && owner === session.current && owner.mounted && serial === requestSerial.current) {
+        timer = setTimeout(poll, 2000)
+      }
     }
     void poll()
     return () => { cancelled = true; clearTimeout(timer) }
@@ -855,9 +870,11 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
     let cancelled = false, timer
     const owner = session.current
     const poll = async () => {
+      const serial = requestSerial.current
       try {
         const result = await boundedRead(signal => api.esimChipCached(reader, undefined, signal))
-        if (cancelled || owner !== session.current || !owner.mounted) return
+        if (cancelled || owner !== session.current || !owner.mounted || serial !== requestSerial.current
+            || readRequest.current) return
         // This is a profile-scoped cache merge.  A reader generation can advance during
         // bridge recovery or a service restart while the physical card remains inserted;
         // discard only mismatched profiles in mergeNotificationSnapshot, rather than
@@ -876,39 +893,34 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
     if (!reader || session.current.key !== identityKey) return
     const owner = session.current
     const serial = ++requestSerial.current
-    let responseGeneration = null
-    const current = () => owner.mounted && serial === requestSerial.current
-      && (owner === session.current || (readBody && cardNow.current?.name === reader
-        && cardNow.current?.iccid === readBody.expected_iccid
-        && responseGeneration != null && cardNow.current?.generation === responseGeneration))
-    if (current()) {
-      setLoading(true)
-      setErr('')
-      setSes([])
-      setMeta({ imei: '' })
-    }
+    const request = readBody ? esimReadOwner(viewNow.current) : null
+    const current = generation => session.current.mounted && serial === requestSerial.current
+      && (owner === session.current || (request && readRequest.current === request
+        && acceptsEsimReadResult(request, generation, viewNow.current)))
+    liveReadOwner.current = null
+    setLoading(true)
+    setErr('')
+    setSes([])
+    setMeta({ imei: '' })
     try {
       const st = await api.esimStatus()
-      // Navigation can unmount this view after it stopped a line. Finish the accepted
-      // read for the same card; only presentation belongs to the component lifetime.
-      if (owner !== session.current) return
-      if (current()) {
-        setStatus(st)
-        setStatusError(false)
-        setStatusLoading(false)
-      }
+      if (!current()) return
+      setStatus(st)
+      setStatusError(false)
+      setStatusLoading(false)
       if (!st.available) {
-        if (current()) {
-          setErr(t('lpac is not installed. Run "sudo ./install.sh build-lpac" on the host.'))
-          setLoaded(false)
-        }
+        setErr(t('lpac is not installed. Run "sudo ./install.sh build-lpac" on the host.'))
+        setLoaded(false)
         return
       }
       // One call loads every SE (chip + profiles + notifications).
+      readRequest.current = request
       const c = readBody ? await api.esimRead(readBody) : await api.esimChip(reader)
-      responseGeneration = c.generation
-      if (!current()) return
-      if (readBody) setReadFeedback(lineRecoveryFeedback(c.line_recovery, t))
+      if (!current(c.generation)) return
+      if (readBody) {
+        liveReadOwner.current = { ...request, generation: c.generation }
+        setReadFeedback(lineRecoveryFeedback(c.line_recovery, t))
+      }
       const list = c.ses || []
       rememberView(list)
       setSes(list)
@@ -928,8 +940,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       setLoaded(true)
       setCachedAt(0)
     } catch (e) {
-      responseGeneration = e.data?.detail?.generation
-      if (!current()) return
+      if (!current(e.data?.detail?.generation)) return
       if (readBody) setReadFeedback(lineRecoveryFeedback(e.data?.detail?.line_recovery, t))
       // Non-eUICC cards surface as a calm empty state, not a red error banner.
       setEmptyReason(isNoCardError(e.message) ? 'no-card' : 'not-euicc')
@@ -938,7 +949,15 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       setMeta({ imei: '' })
       setLoaded(true)
     } finally {
-      if (current()) setLoading(false)
+      if (serial === requestSerial.current && session.current.mounted) {
+        if (request && readRequest.current === request && owner !== session.current
+            && !liveReadOwner.current) {
+          setLoaded(false)
+          setCachePending(true)
+        }
+        if (readRequest.current === request) readRequest.current = null
+        setLoading(false)
+      }
     }
   }, [reader, identityKey, t])
 
@@ -1010,8 +1029,10 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       setProfileSwitch({ iccid: p.iccid, phase: 'error' })
       // The request can fail after the card already switched; resync from the gateway's
       // persisted view instead of leaving the stale optimistic-free state on screen.
+      const serial = requestSerial.current
       api.esimChipCached(reader).then((r) => {
-        if (current() && r?.cached) {
+        if (current() && serial === requestSerial.current && r?.cached) {
+          liveReadOwner.current = null
           setSes(r.ses || [])
           setCachedAt((r.ts || 0) * 1000)
           setLoaded(false)
@@ -1028,10 +1049,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
   const requestLoad = useCallback(async () => {
     if (!reader || loading || busyOp || switchActive || downloadActive) return
     const body = { reader, expected_iccid: selectedCard?.iccid, expected_generation: selectedCard?.generation }
-    if (lineRunning && matchedInst) {
-      Object.assign(body, { resume_line_id: String(matchedInst.id),
-        expected_iccid: selectedCard?.iccid, expected_generation: selectedCard?.generation })
-    }
+    if (lineRunning && matchedInst) body.resume_line_id = String(matchedInst.id)
     setReadFeedback('')
     await loadAll(body)
     await refresh?.()
@@ -1060,17 +1078,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       }
       if (msg.type === 'esim_notifications') {
         if (reader && msg.reader && msg.reader !== reader) return
-        setSes((list) => list.map((se) => {
-          if (msg.se_id && `${se.id || ''}` !== `${msg.se_id}`) return se
-          const current = se.notifications || []
-          const notifications = msg.seq == null
-            ? []
-            : current.filter((item) => `${item.seqNumber ?? item.seq ?? ''}` !== `${msg.seq}`)
-          return { ...se, notifications, profiles: (se.profiles || []).map((profile) => (
-            msg.seq == null ? { ...profile, notification_status: newerNotificationStatus(
-              profile.notification_status, { state: 'empty', updated_at: msg.updated_at || 0 }) } : profile
-          )) }
-        }))
+        setSes(list => applyNotificationChange(list, msg))
         return
       }
       if (msg.type === 'esim_profile') {
@@ -1131,8 +1139,10 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
         updateDownload((d) => ({ ...(d || {}), step: 'completed', event: 'completed', done: true, result: msg.result }))
         showToast?.(t('Profile downloaded'))
         // The backend still owns reader recovery. Refresh only its cache here.
+        const serial = requestSerial.current
         api.esimChipCached(reader).then(r => {
-          if (owner === session.current && owner.mounted && r?.cached) {
+          if (owner === session.current && owner.mounted && serial === requestSerial.current && r?.cached) {
+            liveReadOwner.current = null
             setSes(r.ses || []); setCachedAt((r.ts || 0) * 1000)
           }
         }).catch(() => {})
@@ -1195,6 +1205,59 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       }).catch(() => {})
     }
     if (current()) setBusyOp('')
+  }
+
+  const runNotificationOp = async (label, targets, seq) => {
+    if (notificationActionsBlocked || readRequest.current) return
+    const owner = session.current
+    const request = esimReadOwner(viewNow.current)
+    readRequest.current = request
+    requestSerial.current += 1
+    let generation = request.generation
+    const accept = result => {
+      if (!session.current.mounted || readRequest.current !== request) return false
+      if (owner !== session.current
+          && !acceptsEsimReadResult({ ...request, generation }, result?.generation, viewNow.current)) {
+        liveReadOwner.current = null
+        setSes([])
+        setLoaded(false)
+        setCachePending(true)
+        return false
+      }
+      // Each SE may restart the bridge before the next SE is processed.
+      generation = result?.generation ?? generation
+      liveReadOwner.current = { ...request, generation }
+      setReadFeedback(lineRecoveryFeedback(result?.line_recovery, t))
+      return true
+    }
+    setBusyOp(label)
+    setReadFeedback('')
+    setErr('')
+    try {
+      for (const se of targets) {
+        const target = seTarget(reader, se)
+        if (lineRunning && matchedInst) {
+          Object.assign(target, { resume_line_id: String(matchedInst.id),
+            expected_iccid: request.iccid, expected_generation: generation })
+        }
+        const res = label === 'Remove'
+          ? await api.esimNotificationRemove(seq, target)
+          : await api.esimNotificationsProcess({ ...target, seq })
+        if (!accept(res)) return
+        const change = { se_id: se.id, seq, updated_at: res.updated_at ?? Date.now() / 1000 }
+        setSes(list => applyNotificationChange(list, change))
+        if (['failed', 'cancelled'].includes(res.line_recovery)) return
+      }
+      showToast?.(t('{action} OK', { action: t(label) }))
+    } catch (e) {
+      if (accept(e.data?.detail)) setErr(esimErrorMessage(e, t))
+    } finally {
+      if (readRequest.current === request) {
+        readRequest.current = null
+        setBusyOp('')
+        await refresh?.()
+      }
+    }
   }
 
   const saveNickname = async (nick) => {
@@ -1530,8 +1593,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
                       {seProfiles.map((p) => {
                         const profileEnabled = String(p.profileState || '').toLowerCase() === 'enabled'
                         const enabled = profileEnabled
-                        const profileActionsBlocked = !liveCard || cachePending || loading || downloadActive || ((cachedAt > 0 || !loaded)
-                          && ['pending', 'reading', 'failed'].includes(selectedCard?.identity_state))
+                        const blocked = profileActionsBlocked
                           || !['enabled', 'disabled'].includes(String(p.profileState || '').toLowerCase())
                         const target = seTarget(reader, se)
                         const title = profileDisplayName(p, t('Profile'))
@@ -1580,13 +1642,13 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
                             </div>
                             <div style={{ display: 'flex', gap: 6, minWidth: 0, maxWidth: '100%', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                               {!enabled && (
-                                <button className="btn btn-primary" disabled={!!busyOp || switchActive || profileActionsBlocked}
+                                <button className="btn btn-primary" disabled={!!busyOp || switchActive || blocked}
                                   onClick={() => switchProfile(p, se)}>
                                   {t(switchingTarget ? 'Switching…' : 'Enable')}
                                 </button>
                               )}
                               {enabled && (
-                                <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning || profileActionsBlocked}
+                                <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning || blocked}
                                   onClick={() => runProfileOp('Disable', () => api.esimDisable(p.iccid, target))}>
                                   {t('Disable')}
                                 </button>
@@ -1598,14 +1660,14 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
                                 }}>
                                 {t('Local note')}
                               </button>
-                              <button className="btn btn-ghost" disabled={!!busyOp || switchActive || profileActionsBlocked}
+                              <button className="btn btn-ghost" disabled={!!busyOp || switchActive || blocked}
                                 onClick={() => {
                                   setRenameStatus(null)
                                   setRenameTarget({ se, profile: p, runningLine: lineRunning ? matchedInst : null })
                                 }}>
                                 {t('Rename')}
                               </button>
-                              <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning || profileActionsBlocked}
+                              <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning || blocked}
                                 onClick={() => {
                                   if (!confirm(t('Delete profile {iccid}?', { iccid: p.iccid }))) return
                                   runProfileOp('Delete', () => api.esimDelete(p.iccid, target))
@@ -1628,13 +1690,8 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
       <div className="card" style={{ padding: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
           <div style={{ fontWeight: 700 }}>{t('Notifications')}</div>
-          <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning || !notifications.length}
-            onClick={() => runProfileOp('Process notifications', async () => {
-              for (const se of ses) {
-                if (!(se.notifications || []).length) continue
-                await api.esimNotificationsProcess(seTarget(reader, se))
-              }
-            })}>
+          <button className="btn btn-ghost" disabled={notificationActionsBlocked || !notifications.length}
+            onClick={() => runNotificationOp('Process notifications', ses.filter(se => se.notifications?.length))}>
             {t('Process all')}
           </button>
         </div>
@@ -1666,7 +1723,7 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
                   )}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {notes.map((n) => {
-                      const target = { ...seTarget(reader, se), seq: n.seqNumber ?? n.seq }
+                      const seq = n.seqNumber ?? n.seq
                       return (
                         <div key={`${se.id}:${n.seqNumber ?? n.seq}`} style={{
                           display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center',
@@ -1679,12 +1736,12 @@ function EsimView({ cards, devices = [], instances, refresh, subscribe, showToas
                             </div>
                           </div>
                           <div style={{ display: 'flex', gap: 6 }}>
-                            <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning}
-                              onClick={() => runProfileOp('Process', () => api.esimNotificationsProcess(target))}>
+                            <button className="btn btn-ghost" disabled={notificationActionsBlocked || seq == null}
+                              onClick={() => runNotificationOp('Process', [se], seq)}>
                               {t('Send')}
                             </button>
-                            <button className="btn btn-ghost" disabled={!!busyOp || switchActive || lineRunning}
-                              onClick={() => runProfileOp('Remove', () => api.esimNotificationRemove(n.seqNumber ?? n.seq, seTarget(reader, se)))}>
+                            <button className="btn btn-ghost" disabled={notificationActionsBlocked || seq == null}
+                              onClick={() => runNotificationOp('Remove', [se], seq)}>
                               {t('Remove')}
                             </button>
                           </div>

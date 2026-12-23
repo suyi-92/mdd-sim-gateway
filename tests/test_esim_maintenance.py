@@ -59,7 +59,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(main.cfg, 'get_instance', return_value=self.inst))
         self.enterContext(patch.object(main, '_esim_switch_identity', return_value=('reader:fixture', '')))
         self.enterContext(patch.object(main, '_esim_resolve_reader', return_value=('reader', 0)))
-        self.enterContext(patch.object(main, '_esim_guard_engine'))
+        self.guard = self.enterContext(patch.object(main, '_esim_guard_engine'))
         self.running = self.enterContext(patch.object(main, '_find_running_by_reader', return_value=self.inst))
         self.stop = self.enterContext(patch.object(main, '_stop_instance', new=AsyncMock(side_effect=self.stopped)))
         self.probe = self.enterContext(patch.object(main.sim, 'read_iccid_bounded', return_value='fixture-card'))
@@ -173,6 +173,136 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         result = await main.api_esim_read(self.body)
         self.assertEqual(result['line_recovery'], 'cancelled')
         bridge.assert_not_awaited(); self.start.assert_not_awaited()
+
+    def notification_mocks(self):
+        self.resolve = self.enterContext(patch.object(
+            main, '_esim_resolve_se', return_value={'id': 'one', 'aid': 'fixture-aid'}))
+        self.process = self.enterContext(patch.object(main.lpa, 'notification_process', new=AsyncMock()))
+        self.remove = self.enterContext(patch.object(main.lpa, 'notification_remove', new=AsyncMock()))
+        self.broadcast = self.enterContext(patch.object(main.hub, 'broadcast', new=AsyncMock()))
+        self.cache_remove = self.enterContext(patch.object(main, '_esim_cache_remove_notifications'))
+
+    async def test_process_all_reserves_siblings_and_publishes_after_bridge_recovery(self):
+        self.notification_mocks()
+        names = ['reader', 'sibling']
+        modem = 'fixture-modem'
+        self.enterContext(patch.object(main, '_esim_switch_identity', return_value=(modem, modem)))
+        self.enterContext(patch.object(main, '_esim_modem_reader_names', return_value=names))
+        self.enterContext(patch.object(main.device_state, 'status', return_value={
+            'devices': {modem: {'present': True, 'usb_generation': 'fixture-plug'}}}))
+        bridge = self.enterContext(patch.object(main, '_esim_restart_modem_bridge', new=AsyncMock()))
+
+        async def process(*args, **kwargs):
+            self.stop.assert_awaited_once_with('7', 'esim_maintenance')
+            self.assertTrue(main.hub.esim_switch_lock(modem).locked())
+            self.assertTrue(all(main.hub.lpa_busy.get(name) for name in names))
+            self.broadcast.assert_not_awaited()
+
+        async def refresh(*args):
+            self.assertTrue(all(main.hub.lpa_busy.get(name) for name in names))
+            self.info['generation'] = 5
+            return self.info, names
+
+        self.process.side_effect = process
+        self.enterContext(patch.object(main, '_esim_refresh_modem_readers', new=refresh))
+        result = await main.api_esim_notifications_process({**self.body, 'se_id': 'one'})
+        self.resolve.assert_called_once_with('reader', 0, 'one', None, require=True)
+        self.process.assert_awaited_once_with(
+            'reader', all_notifications=True, autoremove=True, aid='fixture-aid')
+        bridge.assert_awaited_once_with(modem, 'fixture-card', cellular_refresh=False)
+        self.start.assert_awaited_once()
+        self.assertEqual(result['line_recovery'], 'started')
+        self.assertEqual(result['generation'], 5)
+        self.assertEqual(result['se_id'], 'one')
+        self.cache_remove.assert_called_once_with('fixture-card', 'one', None)
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual((event['generation'], event['event']), (5, 'processed'))
+        self.assertNotIn('seq', event)
+        self.assertEqual(event['updated_at'], result['updated_at'])
+        self.assertFalse(main.hub.lpa_busy)
+
+    async def test_single_remove_uses_original_card_for_cache_and_returns_sequence(self):
+        self.notification_mocks()
+        async def start(*args, **kwargs):
+            main.hub.cards['reader'] = {'generation': 5}
+        self.start.side_effect = start
+        result = await main.api_esim_notification_remove(0, se_id='one', **self.body)
+        self.remove.assert_awaited_once_with('reader', 0, aid='fixture-aid')
+        self.process.assert_not_awaited()
+        self.assertEqual((result['ok'], result['seq'], result['se_id']), (True, 0, 'one'))
+        self.assertEqual((result['line_recovery'], result['generation']), ('started', 5))
+        self.cache_remove.assert_called_once_with('fixture-card', 'one', 0)
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual((event['event'], event['seq'], event['generation']), ('removed', 0, 5))
+
+    async def test_process_without_autoremove_restores_line_but_keeps_notification(self):
+        self.notification_mocks()
+        result = await main.api_esim_notifications_process({**self.body, 'seq': 9, 'remove': False})
+        self.process.assert_awaited_once_with('reader', 9, autoremove=False, aid='fixture-aid')
+        self.assertEqual(result['line_recovery'], 'started')
+        self.cache_remove.assert_not_called()
+        self.broadcast.assert_not_awaited()
+
+    async def test_notifications_without_resume_keep_engine_guard_and_never_stop_or_start(self):
+        self.notification_mocks()
+        self.guard.side_effect = main.HTTPException(409, {'code': 'engine_running'})
+        for action in [main.api_esim_notifications_process(), main.api_esim_notification_remove(1)]:
+            with self.assertRaises(main.HTTPException) as raised:
+                await action
+            self.assertEqual(raised.exception.status_code, 409)
+        self.resolve.assert_not_called()
+        self.guard.side_effect = None
+        result = await main.api_esim_notifications_process({'seq': 2})
+        self.assertEqual(result['line_recovery'], 'not_needed')
+        self.process.assert_awaited_once_with('reader', 2, autoremove=True, aid='fixture-aid')
+        self.cache_remove.assert_called_once_with('fixture-card', 'one', 2)
+        self.stop.assert_not_awaited()
+        self.start.assert_not_awaited()
+        self.assertFalse(main.hub.lpa_busy)
+
+    async def test_stale_notification_request_cannot_stop_line_or_touch_card(self):
+        self.notification_mocks()
+        with self.assertRaises(main.HTTPException) as raised:
+            await main.api_esim_notification_remove(9, **{**self.body, 'expected_generation': 3})
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.detail['code'], 'card_changed')
+        self.assertEqual(raised.exception.detail['line_recovery'], 'not_needed')
+        self.stop.assert_not_awaited()
+        self.resolve.assert_not_called()
+        self.remove.assert_not_awaited()
+        self.assertFalse(main.hub.lpa_busy)
+
+    async def test_failed_notification_recovers_line_without_clearing_status(self):
+        self.notification_mocks()
+        self.process.side_effect = main.lpa.LpaError('fixture rejected')
+        with self.assertRaises(main.HTTPException) as raised:
+            await main.api_esim_notifications_process(self.body)
+        self.start.assert_awaited_once()
+        self.assertEqual(raised.exception.detail['line_recovery'], 'started')
+        self.assertEqual(raised.exception.detail['generation'], 4)
+        self.cache_remove.assert_not_called()
+        self.broadcast.assert_not_awaited()
+        self.assertFalse(main.hub.lpa_busy)
+
+    async def test_disconnected_client_does_not_interrupt_notification_or_recovery(self):
+        self.notification_mocks()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def remove(*args, **kwargs):
+            entered.set()
+            await release.wait()
+        self.remove.side_effect = remove
+        client = asyncio.create_task(main.api_esim_notification_remove(9, **self.body))
+        await asyncio.wait_for(entered.wait(), 2)
+        client.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await client
+        self.assertTrue(main.hub.lpa_busy['reader'])
+        self.start.assert_not_awaited()
+        release.set()
+        await asyncio.gather(*list(main.esim_download_tasks))
+        self.start.assert_awaited_once()
+        self.cache_remove.assert_called_once_with('fixture-card', 'one', 9)
+        self.assertFalse(main.hub.lpa_busy)
 
     async def test_download_terminal_result_waits_for_owned_recovery_on_success_and_failure(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
