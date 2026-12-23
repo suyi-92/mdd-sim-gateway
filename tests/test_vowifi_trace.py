@@ -110,6 +110,46 @@ class TraceLifecycleTests(unittest.TestCase):
             for identifier in ('../other', '2/../../../other', ''):
                 with self.assertRaises(ValueError): vowifi_trace.directory(identifier)
 
+    def test_stop_after_worker_reads_request_prevents_native_marker_creation(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp):
+            vowifi_trace.start('2', 15)
+            root = vowifi_trace.directory('2')
+            recorder = worker.Recorder(root, root.parent.parent / 'run')
+            active_request = worker.active_request
+
+            def stop_after_read(value):
+                current = active_request(value)
+                if current:
+                    vowifi_trace.stop('2')
+                    recorder.stop.set()
+                return current
+
+            with patch.object(worker, 'active_request', stop_after_read), \
+                    patch.object(worker, 'write_private', wraps=worker.write_private) as write, \
+                    patch.object(recorder, 'ensure_capture'), patch.object(recorder, 'sample') as sample:
+                recorder.run()
+            self.assertFalse(any(call.args[0] == recorder.marker for call in write.call_args_list))
+            sample.assert_not_called()
+            self.assertFalse(recorder.marker.exists())
+
+    def test_stop_unlinks_marker_under_session_lock_even_without_request(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp):
+            root = vowifi_trace.directory('2')
+            marker = root.parent.parent / 'run' / 'vowifi-trace.enabled'
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            unlink = Path.unlink
+
+            def check_lock(path, **kwargs):
+                if path == marker:
+                    with (root / '.session.lock').open('a') as lock, self.assertRaises(BlockingIOError):
+                        worker.fcntl.flock(lock, worker.fcntl.LOCK_SH | worker.fcntl.LOCK_NB)
+                unlink(path, **kwargs)
+
+            with patch.object(Path, 'unlink', check_lock):
+                vowifi_trace.stop('2')
+            self.assertFalse(marker.exists())
+
     def test_completed_worker_can_resume_same_session_after_a_container_rebuild(self):
         with tempfile.TemporaryDirectory() as temp:
             root, run = Path(temp)/'logs', Path(temp)/'run'
@@ -206,6 +246,21 @@ class TraceLifecycleTests(unittest.TestCase):
             self.assertEqual((recorder.packet_count, recorder.last_sample), (0, 0))
             records = [json.loads(line) for path in root.glob('*.jsonl*') for line in path.read_text().splitlines()]
             self.assertEqual([(r['session'], r['kind']) for r in records], [(new, 'mark')])
+
+    def test_bundle_skips_all_trace_logs_without_a_valid_request_session(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp), \
+                patch.object(config, 'get_settings', return_value={}):
+            root = vowifi_trace.directory('2')
+            root.mkdir(parents=True)
+            record = json.dumps({'kind': 'sip', 'session': SESSION, 'ts': 1})
+            for name in ('sip.jsonl', 'sip.jsonl.1'):
+                (root / name).write_text(record + '\n')
+            for content in (None, 'broken', '{}', '{"session": []}', '{"session": "invalid"}'):
+                with self.subTest(content=content):
+                    if content is not None:
+                        (root / 'request.json').write_text(content)
+                    with zipfile.ZipFile(BytesIO(operations.support_bundle({}))) as archive:
+                        self.assertFalse(any('vowifi-trace' in name for name in archive.namelist()))
 
     def test_bundle_excludes_old_session_from_current_and_rotated_logs(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp), \

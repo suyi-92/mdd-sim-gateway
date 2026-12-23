@@ -138,6 +138,29 @@ class IMSRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.hold())
         self.assertNotIn("7", ims_recovery._attempts)
 
+    async def test_shutdown_during_channel_check_cancels_registration_and_restart(self):
+        self.state["detail"].clear()
+        for phase in ("new", "register"):
+            with self.subTest(phase=phase):
+                if phase == "register":
+                    ims_recovery._attempts["7"] = {
+                        "generation": self.runtime["container_id"], "phase": "register", "deadline": 0}
+                pending = False
+
+                async def stopped():
+                    nonlocal pending
+                    pending = True
+                    return 0
+
+                self.ami.active_channel_count.side_effect = stopped
+                held = await ims_recovery.hold("7", self.inst, self.state, self.runtime, self.ami,
+                                               should_cancel=lambda: pending)
+                self.assertFalse(held)
+                self.assertNotIn("7", ims_recovery._attempts)
+                self.ami.reregister.assert_not_awaited()
+                self.mocks[2].assert_not_called()
+                self.mocks[3].assert_not_called()
+
 
 class SupervisorTests(unittest.TestCase):
     def test_restart_guard_requires_connected_and_confirmed_idle(self):

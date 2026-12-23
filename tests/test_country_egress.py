@@ -659,6 +659,12 @@ class EpdgFakeIpResolutionTests(unittest.TestCase):
             self.assertEqual(failover.classify("DOWN", 4, reason_code="epdg_placeholder"),
                              failover.BLAMES_ELSEWHERE)
 
+    def test_mixed_fake_ip_and_loopback_doh_answer_is_retryable(self):
+        for addresses in (("198.18.0.23", "127.0.0.1"), ("127.0.0.1", "198.18.0.23")):
+            with self.subTest(addresses=addresses), self.assertRaises(RuntimeError) as raised:
+                orch._parse_doh_ipv4({"Status": 0, "Answer": [{"type": 1, "data": ip} for ip in addresses]})
+            self.assertNotIsInstance(raised.exception, orch.EpdgPlaceholderError)
+
     def test_doh_parser_keeps_only_public_a_records(self):
         addresses, ttl = orch._parse_doh_ipv4({
             "Status": 0,

@@ -790,6 +790,8 @@ def support_bundle(status_documents: dict, log_lines: int = 500) -> bytes:
                 trace_sessions[path.parent] = (
                     session if isinstance(session, str) and vowifi_trace.SESSION.fullmatch(session) else None)
             current_session = trace_sessions[path.parent]
+            if current_session is None:
+                continue
             source = path.read_text(errors="replace").splitlines()
             eligible = [safe for line in source
                         if (safe := vowifi_trace.export_line(line, expected_session=current_session))]

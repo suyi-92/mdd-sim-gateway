@@ -297,7 +297,8 @@ class ProfileUpgradeAndIdrModeTests(unittest.TestCase):
                     patch.object(main, "_resolve_reader_index", return_value=0), \
                     patch.object(main.sim, "list_readers", return_value=["USB Reader 0"]), \
                     patch.object(main.sim, "read_card", return_value=card), \
-                    patch.object(main.hub, "cards_list", return_value=[]), \
+                    patch.object(main.hub, "cards_list", return_value=[
+                        {"name": card.reader, "index": 0, "present": True, "iccid": card.iccid}]), \
                     patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                     patch.object(main.hub, "broadcast", new=AsyncMock()), \
                     patch.object(main.hub, "reset_health"), \

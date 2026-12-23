@@ -41,7 +41,7 @@ async def _evidence(iid, inst, generation):
         stability.event(iid, "diagnostics_failed", reason_code="unknown")
 
 
-async def hold(iid, inst, status, runtime, ami) -> bool:
+async def hold(iid, inst, status, runtime, ami, *, should_cancel=None) -> bool:
     """True means this observation must not spend the full Engine rebuild budget.
 
     No task mutates a different container generation. Active/unknown calls pause recovery;
@@ -72,6 +72,10 @@ async def hold(iid, inst, status, runtime, ami) -> bool:
     channels = (status.get("detail") or {}).get("active_channels")
     if channels is None and ami:
         channels = await ami.active_channel_count()
+    # This is the last await before either re-registration or an Asterisk restart.
+    if should_cancel and should_cancel():
+        _attempts.pop(iid, None)
+        return False
     if channels != 0:
         return True  # Never let the generic timeout tear down an active/unobservable call.
     now = time.monotonic()

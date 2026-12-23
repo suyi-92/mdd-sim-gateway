@@ -699,7 +699,7 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
         start.assert_called_once()
         self.assertEqual(start.call_args.args[0]["id"], "1")
 
-    async def test_retirement_failure_rolls_back_only_confirmed_stopped_siblings(self):
+    def _switch_siblings(self):
         lines = {iid: {"id": iid, "enabled": True, "imei_source_device_id": "modem-1"}
                  for iid in ("one", "two")}
 
@@ -708,20 +708,24 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
             line.update(update)
             return dict(line)
 
+        self.enterContext(patch.object(main, "hub", main.Hub()))
+        main.hub.drop_ami = AsyncMock()
+        self.enterContext(patch.object(main.cfg, "list_instances", return_value=list(lines.values())))
+        self.enterContext(patch.object(main.cfg, "get_instance", side_effect=lines.get))
+        self.enterContext(patch.object(main.cfg, "get_settings", return_value={}))
+        self.enterContext(patch.object(main.cfg, "upsert_instance", side_effect=save))
+        self.enterContext(patch.object(main.engine, "is_running", return_value=True))
+        return lines
+
+    async def test_retirement_failure_rolls_back_only_confirmed_stopped_siblings(self):
+        lines = self._switch_siblings()
         restored = []
 
         def check_restart(inst, *_):
             restored.append((inst["id"], all(line["enabled"] for line in lines.values())))
 
         failure = main.engine_retirement.RetirementError("busy")
-        with patch.object(main.cfg, "list_instances", return_value=list(lines.values())), \
-                patch.object(main.cfg, "get_instance", side_effect=lines.get), \
-                patch.object(main.cfg, "get_settings", return_value={}), \
-                patch.object(main.cfg, "upsert_instance", side_effect=save), \
-                patch.object(main.engine, "is_running", return_value=True), \
-                patch.object(main.engine, "stop", side_effect=[True, failure]), \
-                patch.object(main.hub, "health", {}), \
-                patch.object(main.hub, "drop_ami", new=AsyncMock()), \
+        with patch.object(main.engine, "stop", side_effect=[True, failure]), \
                 patch.object(main.egress, "publish") as publish, \
                 patch.object(main, "_start_engine_checked", side_effect=check_restart) as start:
             with self.assertRaises(main.engine_retirement.RetirementError):
@@ -734,6 +738,45 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(health["frozen_code"], "shutdown_pending")
             self.assertEqual(health["frozen_reason"], "Engine shutdown is incomplete.")
             self.assertIsNone(health["next_retry_at"])
+
+    async def test_manual_stop_of_first_sibling_survives_second_retirement_failure(self):
+        lines = self._switch_siblings()
+        main.hub.drop_ami.side_effect = lambda iid: main._cancel_automatic_start(iid, "user_requested")
+        failure = main.engine_retirement.RetirementError("busy")
+        with patch.object(main.engine, "stop", side_effect=[True, failure]), \
+                patch.object(main.egress, "publish"), patch.object(main, "_start_engine_checked") as start:
+            with self.assertRaises(main.engine_retirement.RetirementError):
+                await main._esim_prepare_profile_switch("modem-1")
+        self.assertIn("one", main.hub.manual_stops)
+        self.assertTrue(all(line["enabled"] for line in lines.values()))
+        start.assert_not_called()
+
+    async def test_rollback_rechecks_epoch_and_manual_stop_under_line_lock(self):
+        self._switch_siblings()
+        published = asyncio.Event()
+        with patch.object(main.engine, "stop"), patch.object(main.egress, "publish", side_effect=published.set), \
+                patch.object(main, "_start_engine_checked") as start:
+            previous = await main._esim_prepare_profile_switch("modem-1")
+            published.clear()
+            lock = main.hub.instance_locks["one"] = asyncio.Lock()
+            async with lock:
+                restoring = asyncio.create_task(main._esim_restore_profile_switch(previous))
+                await asyncio.wait_for(published.wait(), timeout=1)
+                main.hub.hotplug_epochs["one"] = previous["one"]["epoch"] + 1
+                main.hub.manual_stops.add("two")
+            await restoring
+        start.assert_not_called()
+
+    async def test_publish_failure_restores_both_siblings_even_if_republish_fails(self):
+        lines = self._switch_siblings()
+        with patch.object(main.engine, "stop"), \
+                patch.object(main.egress, "publish", side_effect=[OSError("initial"), OSError("rollback")]) as publish, \
+                patch.object(main, "_start_engine_checked") as start:
+            with self.assertRaisesRegex(OSError, "initial"):
+                await main._esim_prepare_profile_switch("modem-1")
+        self.assertEqual(publish.call_count, 2)
+        self.assertTrue(all(line["enabled"] for line in lines.values()))
+        self.assertCountEqual([call.args[0]["id"] for call in start.call_args_list], ["one", "two"])
 
     async def test_successful_lpa_with_failed_recovery_reports_the_switch(self):
         """Recovery failure after a successful enable must not read as a failed switch.

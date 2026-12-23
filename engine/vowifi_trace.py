@@ -371,11 +371,14 @@ class Recorder:
                 else:
                     if not self.request or request['session'] != self.request['session']:
                         self.finish()
+                        with self._session_write():
+                            if not self._session_still_active(request['session']):
+                                continue
+                            write_private(self.marker, f"{request['expires_at']} {request['salt']} {request['session']}\n")
                         self.request = request
                         self.packet_count = self.packet_dropped = self.last_sample = 0
                         self.packet_window = (0, 0)
                         self.monotonic_end = time.monotonic() + min(MAX_SECONDS, request['expires_at'] - time.time())
-                        write_private(self.marker, f"{request['expires_at']} {request['salt']} {request['session']}\n")
                         next_sample = 0
                     if time.monotonic() >= self.monotonic_end:
                         self.completed_session = self.request['session']

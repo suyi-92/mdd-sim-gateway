@@ -6481,28 +6481,36 @@ class swu():
 #######################################################################################################################
 #######################################################################################################################
 
-def unusable_epdg_address(address):
-    """True for an address no carrier ePDG can have on the public internet.
-
-    Mirrors control/app/vowifi_support.unusable_epdg_address (the engine image cannot import
-    the control plane). Some carriers keep the standard ePDG name but point it at 127.0.0.1
-    to mean "no public ePDG" (3HK, issue #277); sending IKE there only produces retransmits
-    that look like a dead path. Private ranges stay allowed for lab/LAN ePDGs."""
+def _epdg_address_issue(address):
+    """Mirror Control's routing and carrier verdicts in the standalone Engine."""
     try:
         ip = ipaddress.ip_address(str(address).strip())
     except ValueError:
-        return True
+        return "invalid"
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
-                or ip.is_reserved
-                or (ip.version == 4 and ip in ipaddress.ip_network("198.18.0.0/15"))
-                or (ip.version == 4 and ip in ipaddress.ip_network("0.0.0.0/8")))
+    if ip in ipaddress.ip_network("198.18.0.0/15"):
+        return "fake_ip"
+    if (ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+            or ip.is_reserved or ip in ipaddress.ip_network("0.0.0.0/8")):
+        return "placeholder"
+    return None
+
+
+def is_fake_ip_address(address):
+    return _epdg_address_issue(address) == "fake_ip"
+
+
+def placeholder_epdg_address(address):
+    return _epdg_address_issue(address) == "placeholder"
+
+
+def unusable_epdg_address(address):
+    return _epdg_address_issue(address) is not None
 
 
 def resolve_epdg_destination(name):
-    """(first usable IPv4, every IPv4 answer). The address is None when DNS answered only
-    with placeholders; resolution errors propagate to the caller."""
+    """Return the first usable IPv4 or None, along with every IPv4 answer."""
     answers = []
     for info in socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_DGRAM):
         address = info[4][0]
@@ -7229,14 +7237,14 @@ def main():
         print('Unable to resolve ' + options.destination_addr + '. Exiting.')
         exit(1)
     if destination_addr is None:
-        # Direct mode resolves here; behind a country exit the control plane already refused
-        # this before rendering. Either way, never send IKE_SA_INIT into loopback: it can only
-        # time out, and "ePDG did not answer" would blame the network/exit for a carrier fact.
-        swu_log("ePDG %s resolved only to placeholder/unroutable address(es) %s -- the carrier "
-                "publishes no public ePDG for this SIM; not sending IKE (epdg_placeholder)"
-                % (options.destination_addr, ",".join(_epdg_answers) or "-"))
-        swu_write_status("DOWN", reason_code="epdg_placeholder", reason_policy="no_retry",
-                         epdg=options.destination_addr, addresses=_epdg_answers)
+        if _epdg_answers and all(placeholder_epdg_address(addr) for addr in _epdg_answers):
+            swu_log("ePDG DNS returned only placeholder addresses; not sending IKE (epdg_placeholder)")
+            swu_write_status("DOWN", reason_code="epdg_placeholder", reason_policy="no_retry",
+                             epdg=options.destination_addr, addresses=_epdg_answers)
+        else:
+            if any(is_fake_ip_address(addr) for addr in _epdg_answers):
+                swu_log("Rejected synthetic ePDG DNS answers (Fake-IP); not sending IKE")
+            swu_write_status("DOWN")
         exit(1)
 
     # Bind the smartcard reader to its STABLE physical USB port (USIM_READER_PORT), resolving the

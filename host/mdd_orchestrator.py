@@ -529,6 +529,7 @@ def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
         raise RuntimeError(f"proxy DoH resolver returned DNS status {status}")
     addresses, ttls = set(), []
     placeholders = []
+    saw_fake = False
     for answer in document.get("Answer") or []:
         if not isinstance(answer, dict) or answer.get("type") != 1:
             continue
@@ -537,7 +538,9 @@ def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
         except ipaddress.AddressValueError:
             continue
         if unusable_epdg_address(address):
-            if not any(address in network for network in EPDG_FAKE_IP_NETWORKS):
+            if any(address in network for network in EPDG_FAKE_IP_NETWORKS):
+                saw_fake = True
+            else:
                 placeholders.append(str(address))
             continue
         if not address.is_global:
@@ -547,7 +550,7 @@ def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
             ttls.append(float(answer.get("TTL")))
         except (TypeError, ValueError):
             pass
-    if not addresses and placeholders:
+    if not addresses and placeholders and not saw_fake:
         raise EpdgPlaceholderError("ePDG DNS returned only placeholder addresses: "
                                    + ", ".join(placeholders))
     if not addresses:

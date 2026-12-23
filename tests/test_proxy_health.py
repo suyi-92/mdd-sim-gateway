@@ -292,6 +292,54 @@ class ProxyWarningIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     await main.api_proxy_health_check(self.inst["id"])
             self.assertEqual(raised.exception.status_code, 409)
 
+    async def test_disabling_checks_while_queued_prevents_network_io_and_caching(self):
+        settings = {"proxy_udp_check": True}
+        context = {"country": "gb", "proxy_host": "127.0.0.1", "proxy_port": 1080}
+        monitor = proxy_health.Monitor()
+        monitor.limit = asyncio.Semaphore(0)
+        queued = asyncio.Event()
+        acquire = monitor.limit.acquire
+
+        async def wait_for_slot():
+            queued.set()
+            return await acquire()
+
+        with patch.object(main.cfg, "get_settings", return_value=settings), \
+                patch.object(main.cfg, "list_instances", return_value=[self.inst]), \
+                patch.object(main.cfg, "get_instance", return_value=self.inst), \
+                patch.object(main.hub, "status_cache", {self.inst["id"]: self.base}), \
+                patch.object(main.hub, "proxy_health", monitor), \
+                patch.object(monitor.limit, "acquire", wait_for_slot), \
+                patch.object(egress, "runtime_probe_context", return_value=context), \
+                patch.object(egress, "test_udp_proxy") as probe, \
+                patch.object(main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            poller = asyncio.create_task(main.proxy_health_poller())
+            await asyncio.wait_for(queued.wait(), timeout=1)
+            settings["proxy_udp_check"] = False
+            monitor.limit.release()
+            with self.assertRaises(asyncio.CancelledError):
+                await poller
+        probe.assert_not_called()
+        self.assertFalse(monitor.results)
+
+    async def test_disabling_after_manual_probe_discards_pass_evidence(self):
+        settings = {"proxy_udp_check": True}
+        context = {"country": "gb", "config_fingerprint": "fp", "node": "one", "node_tag": "exit-gb-0"}
+
+        async def disable(*args, **kwargs):
+            settings["proxy_udp_check"] = False
+            return {"state": "passed"}
+
+        with patch.object(main.cfg, "get_settings", return_value=settings), \
+                patch.object(main.cfg, "get_instance", return_value=self.inst), \
+                patch.object(main, "_cached_line_status", return_value=self.base), \
+                patch.object(main.hub, "exit_probe_passed", set()), \
+                patch.object(egress, "runtime_probe_context", return_value=context), \
+                patch.object(main.hub.proxy_health, "refresh", disable):
+            result = await main.api_proxy_health_check(self.inst["id"])
+            self.assertIsNone(result["proxy_health"])
+            self.assertFalse(main.hub.exit_probe_passed)
+
     def test_setting_defaults_on_and_must_be_boolean(self):
         self.assertTrue(proxy_health.enabled({}))
         self.assertTrue(proxy_health.enabled(None))

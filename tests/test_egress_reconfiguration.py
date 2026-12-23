@@ -192,6 +192,20 @@ class ApplyChangedExitTests(unittest.IsolatedAsyncioTestCase):
         await main._apply_changed_country_exit("1", self.ticket)
         self.assertIs(main.hub.egress_updates["1"], newer)
 
+    async def test_failed_retirement_parks_a_newer_ticket(self):
+        newer = {**self.ticket, "revision": "newer", "running": False}
+
+        async def replace_and_fail(*args, **kwargs):
+            main.hub.egress_updates["1"] = newer
+            raise main.engine_retirement.RetirementError("busy")
+
+        self.start.side_effect = replace_and_fail
+        await main._apply_changed_country_exit("1", self.ticket)
+        self.assertIs(main.hub.egress_updates["1"], newer)
+        self.assertFalse(newer["running"])
+        self.assertEqual(main.hub.health_for("1")["frozen_code"], "shutdown_pending")
+        self.assertIsNone(main.hub.health_for("1")["next_retry_at"])
+
     async def test_two_edits_cannot_start_the_same_reader_concurrently(self):
         main.hub.egress_rebuilding.add("1")
         await main._apply_changed_country_exit("1", self.ticket)

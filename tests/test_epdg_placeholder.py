@@ -296,11 +296,16 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 def swu_functions():
     source = ROOT / "engine" / "swu_ike.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    wanted = {"unusable_epdg_address", "resolve_epdg_destination"}
+    wanted = {"_epdg_address_issue", "is_fake_ip_address", "placeholder_epdg_address",
+              "unusable_epdg_address", "resolve_epdg_destination"}
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name in wanted]
     namespace = {"socket": socket, "ipaddress": ipaddress}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    guard = next(node for node in main.body
+                 if isinstance(node, ast.If) and ast.unparse(node.test) == "destination_addr is None")
+    namespace["guard"] = compile(ast.Module(body=[guard], type_ignores=[]), str(source), "exec")
     return namespace
 
 
@@ -320,9 +325,31 @@ class SwuIkeGuardTests(unittest.TestCase):
 
     def test_engine_and_control_agree_on_what_is_unusable(self):
         ns = swu_functions()
-        for address in ("127.0.0.1", "0.0.0.0", "169.254.0.1", "10.0.0.5", "8.8.8.8"):
-            self.assertEqual(ns["unusable_epdg_address"](address),
-                             vowifi_support.unusable_epdg_address(address), address)
+        for address in ("127.0.0.1", "0.0.0.0", "169.254.0.1", "10.0.0.5", "8.8.8.8",
+                        "198.18.0.23", "::ffff:198.19.0.1", "::1", "invalid"):
+            for check in ("unusable_epdg_address", "is_fake_ip_address", "placeholder_epdg_address"):
+                self.assertEqual(ns[check](address), getattr(vowifi_support, check)(address), address)
+
+    def test_direct_mode_fake_ip_refuses_ike_without_a_terminal_carrier_verdict(self):
+        ns = swu_functions()
+        for addresses in (["198.18.0.23"], ["127.0.0.1", "198.18.0.23"], [], ["127.0.0.1"]):
+            answers = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", (ip, 0)) for ip in addresses]
+            with self.subTest(addresses=addresses), patch.object(socket, "getaddrinfo", return_value=answers):
+                destination, resolved = ns["resolve_epdg_destination"]("epdg.test")
+                self.assertIsNone(destination)
+                ns.update(destination_addr=destination, _epdg_answers=resolved, swu_write_status=Mock(),
+                          swu_log=Mock(), options=Mock(destination_addr="epdg.test"))
+                with self.assertRaises(SystemExit) as stopped:
+                    exec(ns["guard"], ns)
+                self.assertEqual(stopped.exception.code, 1)
+                if addresses == ["127.0.0.1"]:
+                    ns["swu_write_status"].assert_called_once_with(
+                        "DOWN", reason_code="epdg_placeholder", reason_policy="no_retry",
+                        epdg="epdg.test", addresses=addresses)
+                else:
+                    ns["swu_write_status"].assert_called_once_with("DOWN")
+                    if addresses:
+                        self.assertIn("Fake-IP", ns["swu_log"].call_args.args[0])
 
     def test_main_writes_a_distinguishable_terminal_reason(self):
         text = (ROOT / "engine" / "swu_ike.py").read_text(encoding="utf-8")

@@ -116,14 +116,14 @@ def start(iid, minutes=60):
 def stop(iid):
     with _LOCK:
         root = directory(iid)
-        request = read_json(root / 'request.json')
-        if request:
-            with (root / '.session.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (root / '.session.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            request = read_json(root / 'request.json')
+            if request:
                 request['expires_at'] = min(int(time.time()), int(request.get('expires_at') or 0))
                 write_private(root / 'request.json', request)
-        # Stop native SIP summaries immediately; the worker observes the request on its next tick.
-        (root.parent.parent / 'run' / 'vowifi-trace.enabled').unlink(missing_ok=True)
+            (root.parent.parent / 'run' / 'vowifi-trace.enabled').unlink(missing_ok=True)
         return status(iid)
 
 

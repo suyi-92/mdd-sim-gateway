@@ -314,6 +314,108 @@ class CardRemovalRaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(main.hub.cards["reader"]["present"])
         main.hub.broadcast.assert_not_awaited()
 
+    async def test_three_vpcd_slots_after_removal_share_one_debounced_start(self):
+        self.running.return_value = False
+        await main._on_card_remove(self.entry)
+        removed_epoch = main.hub.hotplug_epochs["line"]
+        waiting, resume = asyncio.Event(), asyncio.Event()
+        sleepers = []
+
+        async def debounce(seconds):
+            sleepers.append(asyncio.current_task())
+            waiting.set()
+            await resume.wait()
+
+        async def probe(name, idx, port):
+            return main.sim.CardInfo(reader=name, reader_index=idx, present=True,
+                                     iccid=self.inst["iccid"], imsi="fixture-imsi")
+
+        yield_once = asyncio.sleep
+        with patch.object(main.usbreader, "port_for_index", return_value=None), \
+                patch.object(main, "_find_running_by_reader", return_value=None), \
+                patch.object(main, "_probe_inserted_card", probe), \
+                patch.object(main, "_match_instance_by_iccid", return_value=self.inst), \
+                patch.object(main, "_modem_identity_for_reader", return_value={"slots": 3}), \
+                patch.object(main, "_draft_needs_card_read", return_value=False), \
+                patch.object(main, "_line_auto_start_allowed", return_value=(True, "")), \
+                patch.object(main.asyncio, "sleep", debounce), \
+                patch.object(main, "_start_instance", new=AsyncMock()) as start:
+            for slot in range(3):
+                await main._on_card_insert_locked(f"VoWiFi Modem fixture 00 0{slot}", slot)
+                await asyncio.wait_for(waiting.wait(), timeout=1)
+            await yield_once(0)
+            resume.set()
+            await asyncio.gather(*sleepers)
+        self.assertEqual(main.hub.hotplug_epochs["line"], removed_epoch + 1)
+        start.assert_awaited_once_with("line", health_reason="hotplug_start", engine_reason="hotplug",
+                                       automatic_epoch=removed_epoch + 1)
+
+    async def test_queued_removal_retires_a_restarting_container_without_running_check(self):
+        lock = main.hub.instance_locks["line"] = asyncio.Lock()
+        self.running.return_value = False
+        async with lock:
+            await main._on_card_remove(self.entry)
+        await asyncio.gather(*main._background_tasks)
+        self.running.assert_not_called()
+        self.stop.assert_called_once_with("line")
+        self.assertEqual(main.hub.status_cache["line"]["state"], "NO_CARD")
+
+    async def test_docker_error_in_queued_removal_freezes_the_line(self):
+        lock = main.hub.instance_locks["line"] = asyncio.Lock()
+        self.stop.side_effect = main.docker.errors.DockerException("inspect failed")
+        async with lock:
+            await main._on_card_remove(self.entry)
+        await asyncio.gather(*main._background_tasks)
+        self.assertEqual(main.hub.health_for("line")["frozen_code"], "shutdown_pending")
+        main.hub.broadcast.assert_not_awaited()
+
+    async def test_removal_during_reprovision_cancels_start_and_drains_after_unlock(self):
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def preflight(inst):
+            entered.set()
+            await resume.wait()
+            return {"ok": True}
+
+        with patch.object(main, "_refresh_instance_reader_binding", return_value=self.inst), \
+                patch.object(main, "_card_identity_mismatch", return_value=None), \
+                patch.object(main, "_preflight_pin", preflight), \
+                patch.object(main, "_start_engine_checked") as start:
+            task = asyncio.create_task(main.api_reprovision("line"))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            try:
+                self.assertTrue(main.hub.instance_locks["line"].locked())
+                await main._on_card_remove(self.entry)
+                self.stop.assert_not_called()
+            finally:
+                resume.set()
+            with self.assertRaises(main.HTTPException) as raised:
+                await task
+            await asyncio.gather(*main._background_tasks)
+        self.assertEqual(raised.exception.detail["code"], "no_card")
+        start.assert_not_called()
+        self.stop.assert_called_once_with("line")
+
+    async def test_provision_rechecks_presence_after_dropping_ami_under_lock(self):
+        card = main.sim.CardInfo(reader="reader", reader_index=0, reader_port="fixture-port",
+                                 present=True, iccid=self.inst["iccid"], imsi="fixture-imsi")
+
+        async def drop(iid):
+            self.assertTrue(main.hub.instance_locks[iid].locked())
+            main.hub.cards.clear()
+
+        main.hub.drop_ami.side_effect = drop
+        with patch.object(main, "_resolve_reader_index", return_value=0), \
+                patch.object(main.sim, "list_readers", return_value=["reader"]), \
+                patch.object(main.sim, "read_card", return_value=card), \
+                patch.object(main, "_hardware_imei_for_card", return_value=("", "fixture", "reader")), \
+                patch.object(config, "upsert_instance", return_value=self.inst), \
+                patch.object(main, "_start_engine_checked") as start:
+            with self.assertRaises(main.HTTPException) as raised:
+                await main.api_provision({"reader_index": 0})
+        self.assertEqual(raised.exception.detail["code"], "no_card")
+        start.assert_not_called()
+
     async def test_retirement_contention_retries_and_freezes_only_on_persistent_failure(self):
         busy = main.engine_retirement.RetirementError("busy")
         for retry in (True, busy):
@@ -627,8 +729,10 @@ class ShutdownPendingPollTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main.hub.status_cache["pending"]["reason_code"], "shutdown_pending")
 
     async def test_stop_failure_during_ims_hold_wins_over_reg_unanswered(self):
-        async def stop_failed(*args):
+        async def stop_failed(*args, should_cancel):
+            self.assertFalse(should_cancel())
             main._mark_shutdown_pending("pending")
+            self.assertTrue(should_cancel())
             return True
 
         self.compute.return_value = {"state": "REGISTERING", "reason_code": "reg_unanswered", "detail": {}}

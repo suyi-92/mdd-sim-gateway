@@ -1224,8 +1224,10 @@ async def _on_card_insert_locked(
         return
     if info.get("matched"):
         iid = str(info["matched"])
-        if iid in hub.hotplug_epochs and (not previous.get("present")
-                                          or previous.get("matched") != info["matched"]):
+        if (iid in hub.hotplug_epochs
+                and (not previous.get("present") or str(previous.get("matched")) != iid)
+                and not any(c is not info and c.get("present") and str(c.get("matched") or "") == iid
+                            for c in hub.cards.values())):
             hub.hotplug_epochs[iid] += 1
         info.pop("provisioning_error", None)
         info["identity_attempts"] = 0
@@ -1784,13 +1786,13 @@ async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
     async def stop_if_current(*, queued=False):
         if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
             return False
-        running = await asyncio.to_thread(engine.is_running, iid)
-        if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
-            return False
-        if running:
-            await asyncio.to_thread(engine.stop, iid)
-        elif not queued:
-            return False
+        if not queued:
+            if not await asyncio.to_thread(engine.is_running, iid):
+                return False
+            if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
+                return False
+        # A queued retirement also covers a container in Docker's restarting state.
+        await asyncio.to_thread(engine.stop, iid)
         await hub.drop_ami(iid)
         if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
             return True
@@ -1816,7 +1818,7 @@ async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
                 await stop_if_current(queued=True)
             finally:
                 lock.release()
-        except (asyncio.TimeoutError, engine_retirement.RetirementError):
+        except (asyncio.TimeoutError, engine_retirement.RetirementError, docker.errors.DockerException, OSError):
             if hub.hotplug_epochs.get(iid, 0) == removal_epoch:
                 _mark_shutdown_pending(iid)
 
@@ -1824,7 +1826,7 @@ async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
         try:
             async with lock:
                 return await stop_if_current()
-        except engine_retirement.RetirementError:
+        except (engine_retirement.RetirementError, docker.errors.DockerException, OSError):
             pass
     _line_operation_task(finish_after_start())
     return True
@@ -2471,10 +2473,13 @@ def _status_poll_delay(instances: list[dict]) -> float:
 
 
 def _proxy_context(iid: str):
+    settings = cfg.get_settings()
+    if not proxy_health.enabled(settings):
+        return None
     inst = cfg.get_instance(str(iid))
     if not inst or not inst.get("enabled", True):
         return None
-    return egress.runtime_probe_context(inst, cfg.get_settings())
+    return egress.runtime_probe_context(inst, settings)
 
 
 def _with_proxy_health(inst: dict, st: dict) -> dict:
@@ -3274,7 +3279,7 @@ def _exit_identity(context: dict | None) -> tuple | None:
 def _remember_exit_probe_passed(context: dict | None) -> None:
     """Note that this exit answered public DNS/STUN at least once."""
     identity = _exit_identity(context)
-    if identity is None:
+    if identity is None or not proxy_health.enabled(cfg.get_settings()):
         return
     country, fingerprint = identity[0], identity[1]
     hub.exit_probe_passed = {
@@ -3506,6 +3511,8 @@ async def _apply_changed_country_exit(iid: str, ticket: dict) -> None:
         _record_lifecycle(iid, "recovery_succeeded", "maintenance_rebuild", card_present=True)
     except Exception as exc:
         code = _recovery_failure_code(exc)
+        if code == "shutdown_pending":
+            _mark_shutdown_pending(iid)
         if hub.egress_updates.get(iid) is not ticket:
             return
         if code == "recovery_cancelled":
@@ -3518,9 +3525,7 @@ async def _apply_changed_country_exit(iid: str, ticket: dict) -> None:
             hub.egress_updates.pop(iid, None)
             health = hub.health_for(iid)
             reason = "SIM or line configuration requires attention before starting."
-            if code == "shutdown_pending":
-                reason = "Engine shutdown is incomplete."
-            elif code == egress.EPDG_PLACEHOLDER:
+            if code == egress.EPDG_PLACEHOLDER:
                 reason = status_mod.REASONS[code]
             if code == health.get("frozen_code") and health.get("frozen_reason"):
                 reason = health["frozen_reason"]
@@ -3604,7 +3609,8 @@ async def _poll_instance_status(inst: dict) -> None:
                 and runtime["running"]):
             st = previous
             held_previous = True
-        recovering_ims = not (shutdown_pending() or update) and await ims_recovery.hold(iid, inst, st, runtime, ami)
+        recovering_ims = not (shutdown_pending() or update) and await ims_recovery.hold(
+            iid, inst, st, runtime, ami, should_cancel=shutdown_pending)
         if shutdown_pending():
             st = apply_health(iid, inst, st, runtime.get("container_id"))
             held_previous = False
@@ -5188,7 +5194,8 @@ async def _esim_prepare_profile_switch(hardware_id: str) -> dict[str, dict]:
     for inst in affected:
         iid = str(inst["id"])
         state = previous[iid] = {"enabled": bool(inst.get("enabled", True)), "running": False,
-                                 "stopped": False, "uncertain": False}
+                                 "stopped": False, "uncertain": False,
+                                 "epoch": hub.hotplug_epochs.get(iid, 0)}
         try:
             state["running"] = await asyncio.to_thread(engine.is_running, iid)
             if state["enabled"]:
@@ -5205,7 +5212,11 @@ async def _esim_prepare_profile_switch(hardware_id: str) -> dict[str, dict]:
             await _esim_restore_profile_switch(previous)
             raise
     if previous:
-        egress.publish()
+        try:
+            egress.publish()
+        except Exception:
+            await _esim_restore_profile_switch(previous)
+            raise
     return previous
 
 
@@ -5247,16 +5258,22 @@ async def _esim_restore_profile_switch(previous: dict[str, dict]):
             inst = await asyncio.to_thread(
                 cfg.upsert_instance, {"id": iid, "enabled": enabled})
         if enabled and state["running"] and state["stopped"] and not state["uncertain"]:
-            restart.append(inst)
+            restart.append((iid, inst, state.get("epoch")))
     if previous:
-        egress.publish()
-    for inst in restart:
         try:
-            await asyncio.to_thread(
-                _start_engine_checked, inst, cfg.get_settings(),
-                os.environ.get("MDD_DEV_MOUNTS", "") == "1")
-        except Exception as exc:  # noqa
-            log.warning("could not restore line %s after failed eSIM switch: %s", inst["id"], exc)
+            egress.publish()
+        except Exception as exc:
+            log.warning("could not publish restored eSIM exits: %s", type(exc).__name__)
+    for iid, inst, epoch in restart:
+        async with hub.instance_locks.setdefault(iid, asyncio.Lock()):
+            if iid in hub.manual_stops or (epoch is not None and hub.hotplug_epochs.get(iid, 0) != epoch):
+                continue
+            try:
+                await asyncio.to_thread(
+                    _start_engine_checked, inst, cfg.get_settings(),
+                    os.environ.get("MDD_DEV_MOUNTS", "") == "1")
+            except Exception as exc:  # noqa
+                log.warning("could not restore line %s after failed eSIM switch: %s", iid, exc)
 
 
 def _esim_write_bridge_restart_request(
@@ -6528,6 +6545,19 @@ def _raise_preflight_block(iid: str, pf: dict):
     raise _pin_preflight_http(pf)
 
 
+async def _start_provisioned_engine_locked(inst: dict, start_epoch: int):
+    iid = str(inst["id"])
+    hub._msisdn_tries.pop(iid, None)
+    hub.reset_health(iid, "user_requested")
+    await hub.drop_ami(iid)
+    iccid = inst.get("iccid")
+    if (hub.hotplug_epochs.get(iid, 0) != start_epoch
+            or (iccid and not any(c.get("present") and c.get("iccid") == iccid for c in hub.cards_list()))):
+        _raise_preflight_block(iid, {"code": "no_card"})
+    return await asyncio.to_thread(_start_engine_checked, inst, cfg.get_settings(),
+                                   dev_mounts=os.environ.get("MDD_DEV_MOUNTS", "") == "1")
+
+
 @app.post("/api/provision")
 async def api_provision(body: dict):
     """Provision a detected card: verify PIN, read identity, create the line and start it.
@@ -6635,13 +6665,10 @@ async def api_provision(body: dict):
     else:
         inst.update(ports={}, sip_port=None)
     inst = cfg.upsert_instance(inst)
-    hub._msisdn_tries.pop(str(inst["id"]), None)
-    hub.reset_health(inst["id"], "user_requested")
-    # Retire AMI before replacing the container so a cached
-    # client can't keep Login'ing the old (or IP-reused) engine with a stale secret.
-    await hub.drop_ami(str(inst["id"]))
-    await asyncio.to_thread(_start_engine_checked, inst, cfg.get_settings(),
-                            dev_mounts=os.environ.get("MDD_DEV_MOUNTS", "") == "1")
+    iid = str(inst["id"])
+    start_epoch = hub.hotplug_epochs.get(iid, 0)
+    async with hub.instance_locks.setdefault(iid, asyncio.Lock()):
+        await _start_provisioned_engine_locked(inst, start_epoch)
     _refresh_card_matches()
     await hub.broadcast({"type": "cards", "cards": _client_cards()})
     safe = {k: v for k, v in inst.items()
@@ -9307,26 +9334,25 @@ async def api_reprovision(iid: str, body: dict | None = None):
     """Manual re-provision: reset retry state and re-establish the line using the stored
     config (re-reads the SIM, no PIN re-entry). Optional body overrides fields (e.g. sip
     user_agent) before restart. Runs the same PIN preflight as start."""
-    inst = cfg.get_instance(iid)
-    if not inst:
-        raise HTTPException(404, "no such instance")
-    if body:
-        inst = cfg.upsert_instance({"id": str(iid), **body})
-    inst = await asyncio.to_thread(_refresh_instance_reader_binding, inst)
-    mism = _card_identity_mismatch(inst)
-    if mism:
-        _raise_card_mismatch(inst, mism)
-    pf = await _preflight_pin(inst)
-    if not pf["ok"]:
-        if pf.get("clear"):
-            cfg.clear_pin(str(iid))
-        _raise_preflight_block(str(iid), pf)
-    hub._msisdn_tries.pop(str(iid), None)
-    hub.reset_health(iid, "user_requested")
-    await hub.drop_ami(iid)      # engine.start recreates the container (maybe new IP) -> stale client
-    dev = os.environ.get("MDD_DEV_MOUNTS", "") == "1"
-    cid = await asyncio.to_thread(_start_engine_checked, inst, cfg.get_settings(), dev_mounts=dev)
-    asyncio.create_task(push_status(str(iid)))
+    iid = str(iid)
+    start_epoch = hub.hotplug_epochs.get(iid, 0)
+    async with hub.instance_locks.setdefault(iid, asyncio.Lock()):
+        inst = cfg.get_instance(iid)
+        if not inst:
+            raise HTTPException(404, "no such instance")
+        if body:
+            inst = cfg.upsert_instance({**body, "id": iid})
+        inst = await asyncio.to_thread(_refresh_instance_reader_binding, inst)
+        mism = _card_identity_mismatch(inst)
+        if mism:
+            _raise_card_mismatch(inst, mism)
+        pf = await _preflight_pin(inst)
+        if not pf["ok"]:
+            if pf.get("clear"):
+                cfg.clear_pin(iid)
+            _raise_preflight_block(iid, pf)
+        cid = await _start_provisioned_engine_locked(inst, start_epoch)
+    asyncio.create_task(push_status(iid))
     return {"ok": True, "container": cid}
 
 
