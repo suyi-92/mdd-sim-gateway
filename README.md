@@ -13,7 +13,17 @@
   <a href="docs/ARCHITECTURE.md">架构</a>
 </p>
 
-## 本轮新增：1.14.0-vmware.5
+## 本轮新增：1.14.0-vmware.6
+
+修复部分蜂窝模块搭配 Kigen eUICC 切卡时，基带提前刷新卡片打断 `AT+CSIM`，导致
+`SW 6F00` 和卡桥无法自动重建的问题。支持 QMI UIM 复位的模块先关闭切卡命令的即时
+REFRESH，等旧卡桥释放通道后再对目标卡槽断电上电。新桥直接读取 `EF_ICCID` 确认目标卡，
+蜂窝层单独核验订阅，飞行模式下继续延后蜂窝初始化。纯串口模块仍使用原 REFRESH 流程。
+
+卡桥异常退役时，即使先读到旧身份，也会在 20 秒内继续检查换卡。正常停桥读到同卡时
+无需等待。若无法证明换卡且通道关闭失败，仍保留 `sim_access_cleanup_incomplete` 阻断。
+
+### 1.14.0-vmware.5
 
 修复 Telefónica O2 等 Mavenir IMS 核心网在既建 IPsec SA 周期性 VoLTE 续期时返回
 `503 Service Unavailable`（附带数分钟 `Retry-After`）或 `500`/`504` 导致线路每 50 分钟

@@ -2,6 +2,12 @@
 
 All notable changes follow Keep a Changelog and Semantic Versioning.
 
+## [1.14.0-vmware.6] - 2026-12-23
+
+### Fixed
+- 支持 QMI UIM 复位的模块切换 eSIM 时关闭 lpac 即时 REFRESH，避免基带在 `AT+CSIM` 应答前刷新卡片而触发 `SW 6F00`。旧桥释放通道后，编排器只复位已确认的目标卡槽，等待卡片就绪并由新桥实读核验。蜂窝恢复复用本次复位，飞行模式保持不变。无 QMI 模块沿用原 REFRESH 路径。
+- 卡桥异常退役或停机时卡片不可读，最多等待 20 秒确认换卡，期间读到旧身份仍继续探测。正常停桥读到同卡立即清理。未证明换卡且通道关闭失败时，仍保留未关闭通道记录并以退出码 76 阻止自动重建。
+
 ## [1.14.0-vmware.5] - 2026-11-28
 
 ### Fixed

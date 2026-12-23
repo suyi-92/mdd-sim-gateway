@@ -385,6 +385,36 @@ class SIMAccessRecoveryTests(unittest.TestCase):
             self.assertEqual(state["channel_allocated"], 1)
             self.assertEqual(state["logical_channels"][0]["channel"], 2)
 
+    def test_sigterm_with_same_card_probes_once_and_closes_owned_channels_without_waiting(self):
+        card = Mock()
+        card.identity.return_value = {"imei": "", "iccid": "old-card", "iccid_verified": True}
+        card.open_channel.side_effect = (1, 2, 3)
+        card._iccid_from_card.return_value = "old-card"
+        card.close_channel.return_value = True
+        thread = Mock()
+        thread.is_alive.return_value = False
+
+        def signal_handler(signum, handler):
+            if signum == bridge.signal.SIGTERM:
+                handler(signum, None)
+
+        with patch.object(bridge.sys, "argv", ["bridge", "--identity-refresh", "0"]), \
+                patch.object(bridge, "ModemCard", return_value=card), \
+                patch.object(bridge.threading, "Thread", return_value=thread), \
+                patch.object(bridge.signal, "signal", side_effect=signal_handler), \
+                patch.object(bridge.time, "sleep") as sleep:
+            self.assertEqual(bridge.main(), 0)
+        sleep.assert_not_called()
+        card._iccid_from_card.assert_called_once_with()
+        self.assertEqual([c.args[0] for c in card.close_channel.call_args_list], [1, 2, 3])
+
+    def test_unreadable_shutdown_keeps_polling_past_a_transient_old_identity(self):
+        card = Mock()
+        card._iccid_from_card.side_effect = [bridge.ModemError("unavailable"), "old-card", "new-card"]
+        self.assertEqual(bridge.probe_identity_change_on_shutdown(
+            card, "old-card", interval=0), "new-card")
+        self.assertIsNone(card.probe_deadline)
+
     def test_shutdown_detects_card_identity_change_after_refresh_without_closing_old_channels(self):
         with tempfile.TemporaryDirectory() as temp:
             metadata = Path(temp) / "modem.json"
@@ -396,17 +426,31 @@ class SIMAccessRecoveryTests(unittest.TestCase):
                 "iccid_source": "card",
             }
             card.open_channel.side_effect = (1, 2, 3)
-            card._iccid_from_card.side_effect = ["", "8900000000000000002"]
+            elapsed = 0.0
+
+            def advance(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+
+            def read_card():
+                if elapsed == 0:
+                    return card.identity.return_value["iccid"]
+                return "" if elapsed < 12 else "8900000000000000002"
+
+            card._iccid_from_card.side_effect = read_card
             thread = Mock()
             thread.is_alive.return_value = False
+            thread.start.side_effect = lambda: card.stopping.set()
             with patch.object(bridge.sys, "argv", ["bridge", "--modemmanager", "0",
                                                   "--identity-refresh", "0",
                                                   "--metadata-file", str(metadata)]), \
                     patch.object(bridge, "ModemManagerCard", return_value=card), \
                     patch.object(bridge.threading, "Thread", return_value=thread), \
-                    patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_INTERVAL", 0), \
+                    patch.object(bridge.time, "monotonic", side_effect=lambda: elapsed), \
+                    patch.object(bridge.time, "sleep", side_effect=advance), \
                     patch.object(bridge.signal, "signal"):
                 self.assertEqual(bridge.main(), 0)
+            self.assertEqual(elapsed, 12)
             card.close_channel.assert_not_called()
             card.close.assert_called_once()
             state = json.loads(metadata.read_text())
@@ -438,14 +482,18 @@ class SIMAccessRecoveryTests(unittest.TestCase):
                                                       "--metadata-file", str(metadata)]), \
                         patch.object(bridge, "ModemManagerCard", return_value=card), \
                         patch.object(bridge.threading, "Thread", return_value=thread), \
-                        patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_SECONDS", 0.01), \
-                        patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_INTERVAL", 0), \
+                        patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_SECONDS", 0), \
+                        patch("builtins.print") as log, \
                         patch.object(bridge.signal, "signal"):
                     self.assertEqual(bridge.main(), bridge.SIM_ACCESS_CLEANUP_EXIT)
+                self.assertIn("unchanged" if probed else "unreadable", str(log.call_args_list))
+                self.assertNotIn(card.identity.return_value["iccid"], str(log.call_args_list))
+                self.assertNotIn(card.identity.return_value["imei"], str(log.call_args_list))
                 self.assertEqual(card.close_channel.call_count, 3)
                 state = json.loads(metadata.read_text())
                 self.assertTrue(state["channel_cleanup_pending"])
                 self.assertEqual(state["channel_error_code"], "sim_access_cleanup_incomplete")
+                self.assertEqual([entry["channel"] for entry in state["logical_channels"]], [1, 2, 3])
 
 
     def test_shutdown_during_reset_channel_after_close_does_not_double_close_or_exit_76(self):
@@ -518,7 +566,11 @@ class SIMAccessRecoveryTests(unittest.TestCase):
 
             argv = ["vpcd_modem_bridge.py", "--modem", "/dev/null", "--slots", "3",
                     "--metadata-file", str(metadata_path), "--identity-refresh", "0"]
-            with patch.object(bridge.sys, "argv", argv),                     patch.object(bridge, "ModemCard", return_value=card),                     patch.object(bridge, "serve_slot", side_effect=fake_serve),                     patch.object(bridge.signal, "signal"):
+            with patch.object(bridge.sys, "argv", argv), \
+                    patch.object(bridge, "ModemCard", return_value=card), \
+                    patch.object(bridge, "serve_slot", side_effect=fake_serve), \
+                    patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_SECONDS", 0), \
+                    patch.object(bridge.signal, "signal"):
                 rc = bridge.main()
             metadata = json.loads(metadata_path.read_text())
 
@@ -575,7 +627,11 @@ class SIMAccessRecoveryTests(unittest.TestCase):
 
             argv = ["vpcd_modem_bridge.py", "--modem", "/dev/null", "--slots", "3",
                     "--metadata-file", str(metadata_path), "--identity-refresh", "0"]
-            with patch.object(bridge.sys, "argv", argv),                     patch.object(bridge, "ModemCard", return_value=card),                     patch.object(bridge, "serve_slot", side_effect=fake_serve),                     patch.object(bridge.signal, "signal"):
+            with patch.object(bridge.sys, "argv", argv), \
+                    patch.object(bridge, "ModemCard", return_value=card), \
+                    patch.object(bridge, "serve_slot", side_effect=fake_serve), \
+                    patch.object(bridge, "SHUTDOWN_IDENTITY_PROBE_SECONDS", 0), \
+                    patch.object(bridge.signal, "signal"):
                 rc = bridge.main()
             metadata = json.loads(metadata_path.read_text())
 

@@ -1,5 +1,6 @@
 from bridge_identity_fixture import verified_bridge
 import asyncio
+import subprocess
 import tempfile
 import unittest
 import hashlib
@@ -7,12 +8,50 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from control.app import device_state, main
+from control.app import device_state, esim_recovery, main
 from host import mdd_orchestrator, vpcd_modem_bridge
 from host.mdd_orchestrator import Orchestrator
 
 
 class BridgeRestartHandshakeTests(unittest.TestCase):
+    def test_power_on_waits_for_the_selected_slot_and_retries_transient_status_errors(self):
+        app = Orchestrator.__new__(Orchestrator)
+        ok = SimpleNamespace(returncode=0, stdout="Primary GW: slot '2'")
+        other = SimpleNamespace(returncode=0, stdout=(
+            "Slot [1]:\n\tCard state: 'present'\nSlot [2]:\n\tCard state: 'absent'"))
+        ready = SimpleNamespace(returncode=0, stdout="Slot [2]:\n\tCard state: 'present'")
+        with patch.object(app, "_qmi_port_for_assignment", return_value="/dev/cdc-wdm3"), \
+                patch.object(mdd_orchestrator, "run", side_effect=[
+                    ok, ok, ok, subprocess.TimeoutExpired("qmicli", 2), other, ready]) as run, \
+                patch.object(mdd_orchestrator.time, "sleep") as sleep:
+            self.assertEqual(app._uim_power_cycle({}), (True, ""))
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list], [
+            "--uim-get-card-status", "--uim-sim-power-off=2", "--uim-sim-power-on=2",
+            "--uim-get-card-status", "--uim-get-card-status", "--uim-get-card-status"])
+        self.assertTrue(all(c.args[0][-2] == "/dev/cdc-wdm3" for c in run.call_args_list))
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_power_on_readiness_is_bounded_and_rejects_failed_status(self):
+        app = Orchestrator.__new__(Orchestrator)
+        ok = SimpleNamespace(returncode=0, stdout="Primary GW: slot '1'")
+        failed = SimpleNamespace(returncode=1, stdout="Slot [1]:\nCard state: 'present'")
+        with patch.object(app, "_qmi_port_for_assignment", return_value="/dev/cdc-wdm0"), \
+                patch.object(mdd_orchestrator, "run", side_effect=[ok, ok, ok, failed]) as run, \
+                patch.object(mdd_orchestrator, "UIM_READY_TIMEOUT_SECONDS", 0.25), \
+                patch.object(mdd_orchestrator.time, "monotonic", side_effect=[0, 0, 0, 0.25]), \
+                patch.object(mdd_orchestrator.time, "sleep") as sleep:
+            self.assertEqual(app._uim_power_cycle({}), (False, "uim_ready_timeout"))
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(run.call_args.kwargs["timeout"], 0.25)
+
+    def test_unconfirmed_slot_never_cycles_power(self):
+        app = Orchestrator.__new__(Orchestrator)
+        with patch.object(app, "_qmi_port_for_assignment", return_value="/dev/cdc-wdm0"), \
+                patch.object(mdd_orchestrator, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout="Slot [1]:\nCard state: 'present'")) as run:
+            self.assertEqual(app._uim_power_cycle({}), (False, "uim_slot_unconfirmed"))
+        self.assertEqual(run.call_count, 1)
+
     def test_uim_power_cycle_attempts_power_on_when_power_off_raises(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Orchestrator(Path(temp) / "data", Path(temp))
@@ -52,6 +91,52 @@ class BridgeRestartHandshakeTests(unittest.TestCase):
                 app.bridge_restart_status_dir / "cat-busy.json")
             self.assertEqual(status["state"], "resetting_uim")
             self.assertTrue(status["uim_reset"])
+            self.assertFalse(app._cellular_recoveries)
+
+    def test_switch_cycles_after_stop_once_even_if_baseband_is_stale_or_in_flight_mode(self):
+        for flight in (False, True):
+            with self.subTest(flight=flight), tempfile.TemporaryDirectory() as temp:
+                app = Orchestrator(Path(temp) / "data", Path(temp))
+                modem = {"id": "modem-1", "usb_generation": "generation-a"}
+                old = Mock(returncode=0)
+                old.poll.return_value = None
+                app.bridges["modem-1"] = old
+                app.radio_states["modem-1"] = not flight
+                mdd_orchestrator.atomic_json(app.hw_state_path, {"assignments": {"modem-1": modem}})
+                mdd_orchestrator.atomic_json(app.bridge_restart_request_dir / "switch.json", {
+                    "request_id": "switch", "device_id": "modem-1", "usb_generation": "generation-a",
+                    "expected_iccid_sha256": hashlib.sha256(b"profile-target").hexdigest(),
+                    "uim_reset": True, "cellular_refresh": True})
+
+                def reset(assignment):
+                    old.wait.assert_called_once()
+                    self.assertNotIn("modem-1", app.bridges)
+                    self.assertEqual(assignment, modem)
+                    return True, ""
+
+                with patch.object(app, "_uim_power_cycle", side_effect=reset) as cycle, \
+                        patch.object(app, "modem_snapshot", return_value={
+                            "sim_iccid": "profile-old",
+                            "mm_object": "/org/freedesktop/ModemManager1/Modem/9"}) as snapshot, \
+                        patch.object(mdd_orchestrator, "run") as run:
+                    app.process_bridge_restart_requests()
+                    if flight:
+                        app.process_cellular_recoveries([modem], {"modem-1": {"flight_mode": True}}, False)
+                        snapshot.assert_not_called()
+                        self.assertEqual(app._cellular_recoveries["modem-1"]["state"], "waiting_flight_mode")
+                        self.assertEqual(app._cellular_recoveries["modem-1"]["identity_deadline_at"], 0.0)
+                    self.assertIs(app.radio_states["modem-1"], not flight)
+                    self.assertEqual(app.process_cellular_recoveries([modem], {}, True), {"modem-1"})
+                    recovery = app._cellular_recoveries["modem-1"]
+                    self.assertEqual(recovery["state"], "waiting_identity")
+                    self.assertTrue(recovery["power_cycle_completed"])
+                    self.assertGreater(recovery["identity_deadline_at"], 0)
+                    snapshot.return_value = {"sim_iccid": "profile-target", "sim_present": True,
+                                             "subscription_available": True}
+                    self.assertEqual(app.process_cellular_recoveries([modem], {}, True), set())
+                    self.assertEqual(app._cellular_recoveries["modem-1"]["state"], "ready")
+                cycle.assert_called_once()
+                run.assert_not_called()
 
     def test_restart_completes_only_for_new_pid_ready_channels_and_target_iccid(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -819,6 +904,51 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
             "profile", "enable", "profile-target", "1",
             reader_name="VoWiFi Modem modem-1 00 00", aid="fixture-aid", timeout=90)
 
+    async def test_modem_enable_pairs_lpac_refresh_with_the_target_bridge_reset(self):
+        name = "VoWiFi Modem modem-1 00 00"
+        target = {"id": "2", "iccid": "profile-target"}
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        store = esim_recovery.RecoveryStore(str(Path(directory) / "tasks.json"))
+        self.enterContext(patch.object(main, "esim_recoveries", store))
+        self.enterContext(patch.object(main, "_esim_resolve_reader", return_value=(name, 0)))
+        self.enterContext(patch.object(main, "_esim_modem_reader_names", return_value=[name]))
+        self.enterContext(patch.object(main, "_esim_prepare_profile_switch", new=AsyncMock(return_value={})))
+        self.enterContext(patch.object(main, "_esim_resolve_se_owned", new=AsyncMock(
+            return_value={"id": "se", "aid": "fixture-aid"})))
+        self.enterContext(patch.object(main, "_esim_guard_engine"))
+        self.enterContext(patch.object(main, "_esim_vowifi_requested", return_value=False))
+        self.enterContext(patch.object(main, "_esim_profile_operation_result", new=AsyncMock()))
+        self.enterContext(patch.object(main, "_esim_cache_update_profile"))
+        self.enterContext(patch.object(main, "_modem_identity_for_reader", return_value=verified_bridge()))
+        self.enterContext(patch.object(main, "_match_instance_by_iccid", return_value=target))
+        self.enterContext(patch.object(main, "_refresh_instance_reader_binding", return_value=target))
+        self.enterContext(patch.object(main, "_esim_refresh_modem_readers", new=AsyncMock(
+            return_value=({"iccid": "profile-target"}, [name]))))
+        self.enterContext(patch.object(main.egress, "publish"))
+        self.enterContext(patch.object(main.network_operations, "reset"))
+        self.enterContext(patch.object(main.hub, "broadcast", new=AsyncMock()))
+        self.enterContext(patch.object(main.hub, "cards", {
+            name: {"present": True, "identity_state": "confirmed", "iccid": "profile-old"}}))
+        for supported in (True, False, None):
+            observed = {"present": True, "usb_generation": "generation-a"}
+            if supported is not None:
+                observed["uim_reset_supported"] = supported
+            with self.subTest(supported=supported), \
+                    patch.object(device_state, "status", return_value={"devices": {
+                        "modem-1": observed, "modem-2": {"uim_reset_supported": True}}}), \
+                    patch.object(main.lpa, "run_lpac", new=AsyncMock(
+                        return_value=SimpleNamespace(data={}))) as command, \
+                    patch.object(main, "_esim_restart_modem_bridge", new=AsyncMock(return_value={
+                        "request_id": "switch", "state": "channels_ready",
+                        "cellular_recovery": {"state": "waiting_flight_mode"}})) as restart:
+                result = await main.api_esim_enable("profile-target", {})
+                self.assertEqual(result["recovery"]["bridge_state"], "channels_ready")
+                command.assert_awaited_once_with(
+                    "profile", "enable", "profile-target", "0" if supported else "1",
+                    reader_name=name, aid="fixture-aid", timeout=90)
+                restart.assert_awaited_once_with("modem-1", "profile-target", uim_reset=bool(supported))
+                self.assertIs(store.latest("modem-1")["uim_reset"], bool(supported))
+
     async def test_modem_cat_busy_resets_uim_and_retries_once(self):
         cat_busy = main.HTTPException(400, {
             "code": "esim_operation_failed",
@@ -827,9 +957,13 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
         recovery = {
             "card": {"iccid": "profile-target"}, "readers": ["reader"],
             "instance_id": "2", "bridge": {"state": "channels_ready"},
+            "start_allowed": False,
         }
         target = {"id": "2", "iccid": "profile-target", "enabled": False,
                   "provisioning_state": "ready"}
+        observed = {"present": True, "uim_reset_supported": True}
+        self.enterContext(patch.object(device_state, "status", return_value={"devices": {"modem-1": observed}}))
+        self.enterContext(patch.object(main, "_esim_restore_profile_switch", new=AsyncMock()))
         with patch.object(main, "_esim_resolve_reader", return_value=("reader", 0)), \
                 patch.object(main, "_esim_switch_identity",
                              return_value=("modem-1", "modem-1")), \
@@ -840,14 +974,14 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_esim_profile_event", new=AsyncMock()), \
                 patch.object(main, "_esim_resolve_se_owned",
                              new=AsyncMock(return_value={"id": "se", "aid": "a"})), \
-                patch.object(main, "_esim_enable_verified", new=lambda *_a, **_k: object()), \
+                patch.object(main, "_esim_enable_verified", new=Mock(return_value=object())) as enable, \
                 patch.object(main, "_esim_run", new=AsyncMock(
                     side_effect=[cat_busy, None])) as run, \
                 patch.object(main, "_esim_restart_modem_bridge",
                              new=AsyncMock(return_value={"state": "channels_ready"})) as restart, \
                 patch.object(main, "_esim_wait_for_confirmed_card", new=AsyncMock()), \
                 patch.object(main, "_esim_recover_profile_switch",
-                             new=AsyncMock(return_value=recovery)), \
+                             new=AsyncMock(return_value=recovery)) as recover, \
                 patch.object(main, "_match_instance_by_iccid", return_value=target), \
                 patch.object(main, "_esim_cache_update_profile"), \
                 patch.object(main.hub, "cards", {
@@ -858,11 +992,21 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_update_esim_recovery", new=AsyncMock()), \
                 patch.object(main.cfg, "upsert_instance", side_effect=lambda value, **_: value):
             result = await main.api_esim_enable("profile-target", {})
+            self.assertTrue(result["ok"])
+            self.assertEqual(run.await_count, 2)
+            self.assertEqual([c.kwargs["refresh"] for c in enable.call_args_list], [False, False])
+            self.assertTrue(recover.await_args.kwargs["uim_reset"])
+            restart.assert_awaited_once_with(
+                "modem-1", "profile-old", cellular_refresh=False, uim_reset=True)
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(run.await_count, 2)
-        restart.assert_awaited_once_with(
-            "modem-1", "profile-old", cellular_refresh=False, uim_reset=True)
+            observed["uim_reset_supported"] = False
+            run.side_effect = cat_busy
+            with self.assertRaises(main.HTTPException) as caught:
+                await main.api_esim_enable("profile-target", {})
+            self.assertIs(caught.exception, cat_busy)
+            self.assertTrue(enable.call_args.kwargs["refresh"])
+            self.assertEqual(run.await_count, 3)
+            self.assertEqual(restart.await_count, 1)
 
     async def test_native_reader_lpa_failure_restores_the_old_line(self):
         previous = {"7": {"enabled": True, "running": False}}

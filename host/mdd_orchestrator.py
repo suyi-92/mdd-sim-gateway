@@ -427,7 +427,8 @@ BRIDGE_TERMINAL_FAILURE_ATTEMPTS = 3
 # Eight seconds killed it before that cleanup and leaked channels across every managed update.
 # Keep the force-kill fallback bounded below systemd's 90-second service stop timeout, but give
 # the child enough time to publish its stopped generation and release only its own channels.
-BRIDGE_STOP_GRACE_SECONDS = 60.0
+BRIDGE_STOP_GRACE_SECONDS = 75.0
+UIM_READY_TIMEOUT_SECONDS = 8.0
 ESIM_CELLULAR_RECOVERY_SECONDS = float(
     os.environ.get("MDD_ESIM_CELLULAR_RECOVERY_SECONDS", "600"))
 ESIM_CELLULAR_IDENTITY_WAIT_SECONDS = float(
@@ -1100,19 +1101,27 @@ class Orchestrator:
         self._bridge_restarts[request_id] = value
         return value
 
-    @staticmethod
-    def _qmi_port_for_assignment(assignment: dict) -> str:
+    @classmethod
+    def _qmi_port_for_assignment(cls, assignment: dict) -> str:
         """Find the QMI control node belonging to one USB modem, without guessing a port."""
         usb_path = str(assignment.get("usb_path") or "").strip()
-        if not re.fullmatch(r"[0-9-]+(?:\.[0-9]+)?", usb_path):
+        if not re.fullmatch(r"\d+-\d+(?:\.\d+)*", usb_path) or not shutil.which("qmicli"):
+            return ""
+        usb = Path("/sys/bus/usb/devices") / usb_path
+        generation = assignment.get("usb_generation")
+        if generation and cls._usb_generation(usb) != generation:
             return ""
         for node in sorted(Path("/sys/class/usbmisc").glob("cdc-wdm*")):
             try:
-                resolved = str(node.resolve())
+                # MBIM also creates cdc-wdm nodes. Match the owning USB interface and driver.
+                interface = (node / "device").resolve(strict=True)
+                port = Path("/dev") / node.name
+                if (interface.parent == usb.resolve(strict=True)
+                        and (interface / "driver").resolve(strict=True).name == "qmi_wwan"
+                        and port.is_char_device()):
+                    return str(port)
             except OSError:
                 continue
-            if f"/{usb_path}/" in resolved:
-                return f"/dev/{node.name}"
         return ""
 
     def _uim_power_cycle(self, assignment: dict) -> tuple[bool, str]:
@@ -1120,7 +1129,8 @@ class Orchestrator:
         port = self._qmi_port_for_assignment(assignment)
         if not port:
             return False, "qmi_device_unavailable"
-        base = ["timeout", "25s", "qmicli", "--device-open-proxy", "-d", port]
+        qmi = ["qmicli", "--device-open-proxy", "-d", port]
+        base = ["timeout", "25s", *qmi]
         try:
             status = run([*base, "--uim-get-card-status"])
         except (OSError, subprocess.SubprocessError):
@@ -1146,7 +1156,23 @@ class Orchestrator:
                 on = None
         if off is None or off.returncode or on is None or on.returncode:
             return False, "uim_power_cycle_failed"
-        return True, ""
+        # Power-on acknowledgement precedes card insertion. A sibling slot cannot
+        # establish readiness for the slot whose sessions we just reset.
+        deadline = time.monotonic() + UIM_READY_TIMEOUT_SECONDS
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                status = run([*qmi, "--uim-get-card-status"], timeout=min(2.0, remaining))
+            except OSError:
+                return False, "uim_status_failed"
+            except subprocess.SubprocessError:
+                status = None
+            if status and not status.returncode:
+                text = status.stdout or ""
+                states = re.findall(r"Slot \[(\d+)\]:\s+Card state:\s+'([^']+)'", text)
+                if (slot, "present") in states:
+                    return True, ""
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        return False, "uim_ready_timeout"
 
     def _restore_bridge_exit_evidence(self, modem: dict) -> bool:
         """Recover a child's durable failure if the supervisor died before recording it."""
@@ -1268,6 +1294,7 @@ class Orchestrator:
                     self._bridge_restart_status(request, "failed", error=error)
                     self.log(f"eSIM UIM reset failed for device {device_id}: {error}")
                     continue
+                self.cellular_states.pop(device_id, None)
                 self.log(f"eSIM UIM reset completed for device {device_id}")
             if cellular_refresh:
                 now = time.time()
@@ -1277,8 +1304,9 @@ class Orchestrator:
                     expected_iccid_sha256=expected_iccid_sha256,
                     usb_generation=str(assignment.get("usb_generation") or ""),
                     requested_at=requested_at, deadline_at=now + ESIM_CELLULAR_RECOVERY_SECONDS,
-                    attempts=0, power_cycle_completed=False,
-                    identity_deadline_at=0.0, next_attempt_at=0.0,
+                    attempts=int(uim_reset), power_cycle_completed=uim_reset,
+                    identity_deadline_at=0.0,
+                    next_attempt_at=0.0, error_code="",
                 )
 
     def process_cellular_recoveries(
@@ -1371,7 +1399,11 @@ class Orchestrator:
 
             if recovery.get("power_cycle_completed"):
                 identity_deadline = float(recovery.get("identity_deadline_at") or 0)
-                if identity_deadline and now >= identity_deadline:
+                if not identity_deadline:
+                    self._set_cellular_recovery(
+                        device_id, "waiting_identity", phase="baseband_identity",
+                        identity_deadline_at=now + ESIM_CELLULAR_IDENTITY_WAIT_SECONDS)
+                elif now >= identity_deadline:
                     self._set_cellular_recovery(
                         device_id, "failed", phase="baseband_identity",
                         error_code=("subscription_unavailable" if actual and hashlib.sha256(actual.encode()).hexdigest() == expected
@@ -1890,6 +1922,7 @@ class Orchestrator:
                     if mm_active and assignment.get("tty") else "",
                 "desired": wanted,
                 "usb_generation": str(assignment.get("usb_generation") or ""),
+                "uim_reset_supported": bool(self._qmi_port_for_assignment(assignment)),
                 # Registration and bearer state come from this device's ModemManager object.
                 "actual": {"cellular_backend_active": backend_active,
                            "cellular_radio_enabled": radio_enabled,

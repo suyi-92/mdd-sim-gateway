@@ -68,7 +68,7 @@ SIM_ACCESS_CLEANUP_EXIT = 76
 BRIDGE_RECOVERY_WINDOW = 3600.0
 BRIDGE_RECOVERY_ATTEMPTS = 3
 BRIDGE_WORKER_STOP_SECONDS = 15.0
-SHUTDOWN_IDENTITY_PROBE_SECONDS = 10.0
+SHUTDOWN_IDENTITY_PROBE_SECONDS = 20.0
 SHUTDOWN_IDENTITY_PROBE_INTERVAL = 0.5
 
 
@@ -505,6 +505,16 @@ class ATSerial(serial.Serial if serial else object):
 
 
 class ModemCard:
+    probe_deadline = None
+
+    def _at_timeout(self):
+        if self.probe_deadline is None:
+            return self.timeout
+        remaining = self.probe_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ModemError("shutdown identity probe timed out")
+        return min(self.timeout, remaining)
+
     def __init__(self, port, baud=115200, timeout=10.0, debug=False):
         if serial is None:
             raise ModemError("pyserial is required for direct modem access")
@@ -545,10 +555,11 @@ class ModemCard:
             stopping = getattr(self, "stopping", None)
             if stopping is not None and stopping.is_set():
                 raise BridgeStopping("bridge is stopping")
+            timeout = self._at_timeout()
             self.ser.reset_input_buffer()
             self.ser.write((command + "\r").encode("ascii"))
             buf = bytearray()
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 chunk = self.ser.read(1024)
                 if chunk:
@@ -838,7 +849,7 @@ class ModemManagerCard(ModemCard):
                     ["mmcli", "-m", self.modem, "--command=" + command],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    timeout=self.timeout,
+                    timeout=self._at_timeout(),
                     check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
@@ -953,8 +964,7 @@ def write_metadata(path, data):
 
 
 def probe_identity_change_on_shutdown(card, initial_verified_iccid, *,
-                                      timeout=SHUTDOWN_IDENTITY_PROBE_SECONDS,
-                                      interval=SHUTDOWN_IDENTITY_PROBE_INTERVAL):
+                                      wait_for_change=False, timeout=None, interval=None):
     """Confirm whether a verified card switched identity before closing old channels.
 
     During an eSIM EnableProfile REFRESH, the eUICC resets its session and invalidates the
@@ -964,18 +974,33 @@ def probe_identity_change_on_shutdown(card, initial_verified_iccid, *,
     """
     if not initial_verified_iccid or not hasattr(card, "_iccid_from_card"):
         return ""
-    deadline = time.monotonic() + max(0.0, float(timeout))
+    if timeout is None:
+        timeout = SHUTDOWN_IDENTITY_PROBE_SECONDS
+    if interval is None:
+        interval = SHUTDOWN_IDENTITY_PROBE_INTERVAL
+    deadline = time.monotonic() + max(0.0, timeout)
     while True:
+        card.probe_deadline = deadline
         try:
             observed = card._iccid_from_card()
         except (ModemError, OSError):
             observed = ""
-        if isinstance(observed, str) and observed:
+        finally:
+            card.probe_deadline = None
+        if not isinstance(observed, str) or not observed:
+            observed = ""
+            wait_for_change = True
+        elif observed != initial_verified_iccid:
             return observed
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return ""
-        time.sleep(min(max(0.0, float(interval)), remaining))
+        if not wait_for_change or remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        if time.monotonic() >= deadline:
+            break
+    print("[bridge] shutdown identity probe: %s" %
+          ("unchanged" if observed else "unreadable"), flush=True)
+    return observed
 
 
 def retain_hardware_identity(previous, observed):
@@ -1151,14 +1176,22 @@ def main():
         metadata_thread.start()
         threads.append(metadata_thread)
 
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    orderly_stop = False
+
+    def request_stop(*_):
+        nonlocal orderly_stop
+        if not stopping.is_set():
+            orderly_stop = True
+            stopping.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     try:
         while (not stopping.is_set() and not card.access_health.failed.is_set()
                and all(thread.is_alive() for thread in threads)):
             stopping.wait(1)
     except KeyboardInterrupt:
-        pass
+        request_stop()
     finally:
         stopping.set()
         deadline = time.monotonic() + BRIDGE_WORKER_STOP_SECONDS
@@ -1186,7 +1219,9 @@ def main():
         # A newly proved physical card cannot inherit the old card's channel ownership.
         # Its baseband may already own those numbers, so do not CLOSE old-generation slots.
         if retirement.get("channel_error") != "card_identity_changed" and initial_verified_iccid:
-            observed_iccid = probe_identity_change_on_shutdown(card, initial_verified_iccid)
+            observed_iccid = probe_identity_change_on_shutdown(
+                card, initial_verified_iccid,
+                wait_for_change=not orderly_stop or card.access_health.failed.is_set())
             if observed_iccid and observed_iccid != initial_verified_iccid:
                 changed = logical_channel_metadata(
                     [], args.slots, "error", "card_identity_changed")

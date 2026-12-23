@@ -10,6 +10,23 @@ from control.app import esim_operations, lpa, main, usbreader
 
 
 class EnableOutcomeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_refresh_lost_reply_is_proved_on_the_selected_se_before_uim_reset(self):
+        with patch.object(main.hub, 'cards', {'reader': {'iccid': 'old-card'}}), \
+                patch.object(main, '_device_identities', return_value={
+                    'modem-1': {'bridge_generation': 'original', 'iccid': 'old-card'}}), \
+                patch.object(lpa, 'run_lpac', new=AsyncMock(side_effect=lpa.LpaError(
+                    'es10c_enable_profile'))) as command, \
+                patch.object(lpa, 'profile_list', new=AsyncMock(return_value=[
+                    {'iccid': 'target-card', 'profileState': 'enabled'}])) as listing, \
+                patch.object(lpa, 'maybe_process_notifications', new=AsyncMock()) as notify:
+            await main._esim_enable_verified('reader', 'target-card', aid='fixture-aid',
+                                             hardware_id='modem-1', refresh=False,
+                                             process_notifications=False)
+        command.assert_awaited_once_with('profile', 'enable', 'target-card', '0',
+                                         reader_name='reader', aid='fixture-aid', timeout=90)
+        listing.assert_awaited_once_with('reader', aid='fixture-aid', timeout=10)
+        notify.assert_not_awaited()
+
     async def test_failed_reply_with_fresh_target_enabled_continues_without_replaying_write(self):
         error = lpa.LpaError('es10c_enable_profile')
         with patch.object(lpa, 'profile_enable', new=AsyncMock(side_effect=error)) as enable, \

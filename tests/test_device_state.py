@@ -676,6 +676,39 @@ modem.3gpp.packet-service-state : attached
         self.assertFalse(app.radio_states["modem-a"])
         run.assert_not_called()
 
+    def test_uim_reset_capability_is_scoped_to_the_attached_qmi_interface(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = Orchestrator(root / "data", root, dry_run=True)
+            usb = root / "sys/bus/usb/devices"
+            misc = root / "sys/class/usbmisc"
+            (root / "dev").mkdir()
+            for index, driver in enumerate(("qmi_wwan", "cdc_mbim")):
+                path = f"1-2.{index + 1}"
+                interface = usb / path / f"{path}:1.4"
+                (interface / driver).mkdir(parents=True)
+                (interface / "driver").symlink_to(interface / driver)
+                node = misc / f"cdc-wdm{index}"
+                node.mkdir(parents=True)
+                (node / "device").symlink_to(interface)
+                (root / "dev" / node.name).symlink_to("/dev/null")
+            assignments = {
+                "qmi": {"usb_path": "1-2.1", "usb_generation": app._usb_generation(usb / "1-2.1")},
+                "mbim": {"usb_path": "1-2.2"}, "serial": {"usb_path": "1-2"},
+                "stale": {"usb_path": "1-2.1", "usb_generation": "previous"},
+            }
+            with patch.object(app, "service_active", return_value=False), \
+                    patch.object(mdd_orchestrator, "Path", side_effect=lambda path: root / str(path).lstrip("/")), \
+                    patch.object(mdd_orchestrator.shutil, "which", return_value="/usr/bin/qmicli") as which:
+                app.publish_device_status({"offline": {}}, assignments)
+                devices = json.loads(app.device_status_path.read_text())["devices"]
+                self.assertIs(devices["qmi"]["uim_reset_supported"], True)
+                for name in ("mbim", "serial", "stale", "offline"):
+                    self.assertIs(devices[name]["uim_reset_supported"], False)
+                self.assertNotIn("cdc-wdm", str(devices))
+                which.return_value = None
+                self.assertEqual(app._qmi_port_for_assignment(assignments["qmi"]), "")
+
     def test_sim_missing_is_a_settled_state_not_an_endless_radio_transition(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

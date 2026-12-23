@@ -60,7 +60,7 @@ ESIM_CARD_REFRESH_ATTEMPTS = int(
 ESIM_CARD_REFRESH_INTERVAL = float(
     os.environ.get("MDD_ESIM_CARD_REFRESH_INTERVAL", "0.75"))
 ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT = float(
-    os.environ.get("MDD_ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT", "25"))
+    os.environ.get("MDD_ESIM_ENABLE_BRIDGE_RECHECK_TIMEOUT", "60"))
 DEVICE_RESCAN_VPCD_CONNECT_GRACE_SECONDS = float(
     os.environ.get("MDD_DEVICE_RESCAN_VPCD_CONNECT_GRACE", "6"))
 ESIM_CARD_CONFIRM_WAIT_SECONDS = float(
@@ -5136,7 +5136,7 @@ async def _esim_wait_notification_reader(name: str, iccid: str) -> None:
 
 async def _esim_recover_profile_switch(name: str, hardware_id: str, iccid: str,
                                      *, after_bridge=None, recovery_task_id: str = "",
-                                     on_notification_deferred=None) -> dict:
+                                     on_notification_deferred=None, uim_reset: bool = False) -> dict:
     """Rebuild the modem bridge, publish the new line, and return before Engine startup.
 
     Country egress can need longer than one startup attempt to resolve and route a new ePDG.
@@ -5147,7 +5147,7 @@ async def _esim_recover_profile_switch(name: str, hardware_id: str, iccid: str,
     if recovery_task_id:
         await _update_esim_recovery(
             recovery_task_id, "bridge_recovery", phase="bridge_recovery")
-    bridge = await _esim_restart_modem_bridge(hardware_id, iccid)
+    bridge = await _esim_restart_modem_bridge(hardware_id, iccid, uim_reset=uim_reset)
     bridge_ready_at = time.monotonic()
     cellular_recovery = bridge.get("cellular_recovery") or {}
     if recovery_task_id:
@@ -5500,6 +5500,14 @@ async def _resume_persisted_esim_bridge(task: dict) -> None:
             # Drain an already-running card probe before the bridge transaction starts.
             async with hub.reader_lock(reader):
                 pass
+            observed = (device_state.status().get("devices") or {}).get(device_id) or {}
+            if (not observed.get("present") or (task.get("hardware_generation")
+                    and task["hardware_generation"] != observed.get("usb_generation"))):
+                return
+            uim_reset = (not task.get("bridge_request_id")
+                         and task.get("uim_reset", observed.get("uim_reset_supported")) is True)
+            if uim_reset and observed.get("uim_reset_supported") is not True:
+                return
             for name in readers:
                 hub.lpa_busy[name] = True
             try:
@@ -5521,6 +5529,7 @@ async def _resume_persisted_esim_bridge(task: dict) -> None:
 
                 recovery = await _esim_recover_profile_switch(
                     reader, device_id, iccid,
+                    uim_reset=uim_reset,
                     after_bridge=process_after_bridge,
                     recovery_task_id=str(task.get("id") or ""),
                     on_notification_deferred=report_notification)
@@ -5554,9 +5563,17 @@ async def _advance_esim_cellular_recovery(task: dict) -> None:
     if not observed.get("present", False):
         return
 
+    if state in {"switching", "profile_enabled", "bridge_recovery"} and capability_lock.locked():
+        return
     identity = _device_identities().get(device_id) or {}
     bridge_iccid = str(identity.get("iccid") or "") if _bridge_card_evidence(identity) else ""
-    if bridge_iccid and bridge_iccid != iccid:
+    # EnableProfile without REFRESH can leave the original bridge reporting its
+    # pre-switch EF_ICCID until the requested UIM cycle. Never excuse a new bridge.
+    pending_reset = (state in {"profile_enabled", "bridge_recovery"}
+                     and task.get("uim_reset") is True and not task.get("bridge_request_id"))
+    original_bridge = (pending_reset and task.get("source_bridge_generation")
+                       and identity.get("bridge_generation") == task["source_bridge_generation"])
+    if bridge_iccid and bridge_iccid != iccid and not original_bridge:
         await _update_esim_recovery(
             task_id, "cancelled", phase="cancelled", error_code="profile_changed")
         return
@@ -5577,7 +5594,7 @@ async def _advance_esim_cellular_recovery(task: dict) -> None:
             return
         else:
             return
-    if state == "profile_enabled":
+    if state == "profile_enabled" or pending_reset:
         await _resume_persisted_esim_bridge(task)
         return
     if not task.get("local_identity_verified"):
@@ -11710,6 +11727,7 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
                     "card": hub.cards.get(name)}
 
         observed = (device_state.status().get("devices") or {}).get(hardware_id) or {}
+        uim_reset = observed.get("uim_reset_supported") is True
         previous_recoveries = [task for task in await asyncio.to_thread(esim_recoveries.active)
                                if task.get("device_id") == hardware_id]
         recovery_task = await asyncio.to_thread(
@@ -11747,16 +11765,18 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
                 recovery_task_id, None, se_id=str(se.get("id") or ""),
                 se_aid=str(se.get("aid") or ""))
             async def enable_profile():
-                return await _esim_run(
+                source = (_modem_identity_for_reader(name) or {}) if uim_reset else {}
+                await _esim_run(
                     name, idx, _esim_enable_verified(
                         name, iccid, aid=se.get("aid"), hardware_id=hardware_id,
-                        process_notifications=False),
+                        refresh=not uim_reset, process_notifications=False),
                     keep_busy=True, profile_iccid=iccid)
+                return str(source.get("bridge_generation") or "")
 
             try:
-                await enable_profile()
+                source_generation = await enable_profile()
             except HTTPException as exc:
-                if not _esim_cat_busy_http_error(exc):
+                if not uim_reset or not _esim_cat_busy_http_error(exc):
                     raise
                 active_iccid = str((hub.cards.get(name) or {}).get("iccid") or "")
                 if not active_iccid or active_iccid == iccid:
@@ -11769,10 +11789,11 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
                 await _esim_restart_modem_bridge(
                     hardware_id, active_iccid, cellular_refresh=False, uim_reset=True)
                 await _esim_wait_for_confirmed_card(name)
-                await enable_profile()
+                source_generation = await enable_profile()
             lpa_succeeded = True
             await _update_esim_recovery(
-                recovery_task_id, "profile_enabled", phase="profile_enabled")
+                recovery_task_id, "profile_enabled", phase="profile_enabled",
+                uim_reset=uim_reset, source_bridge_generation=source_generation)
             await asyncio.to_thread(_esim_cache_update_profile, iccid, state="enabled")
             notification_status = await report_notification({"state": "pending"})
             await _esim_profile_event(
@@ -11795,7 +11816,7 @@ async def _enable_esim_profile(iccid: str, body: dict | None = None):
             try:
                 recovery = await _esim_recover_profile_switch(
                     name, hardware_id, iccid, after_bridge=process_after_bridge,
-                    recovery_task_id=recovery_task_id,
+                    recovery_task_id=recovery_task_id, uim_reset=uim_reset,
                     on_notification_deferred=report_notification)
             except Exception as exc:  # noqa
                 deferred = await _defer_unreadable_subscription(recovery_task_id, exc)

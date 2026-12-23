@@ -128,7 +128,8 @@ class SwitchOrderingTests(unittest.IsolatedAsyncioTestCase):
             order.append(args[:2])
             self.assertTrue(main.hub.lpa_busy[name])
             return main.lpa.LpaResult(data={})
-        async def bridge(*args):
+        async def bridge(*args, uim_reset):
+            self.assertFalse(uim_reset)
             order.append('bridge')
             return {'state': 'channels_ready'}
         async def ready(*args):

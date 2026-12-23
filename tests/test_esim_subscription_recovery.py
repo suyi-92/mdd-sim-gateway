@@ -142,6 +142,38 @@ class FailedOutcomeRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.latest('modem-a')['id'], old['id'])
         self.assertEqual(self.store.active(), [])
 
+    async def test_resume_uses_reset_only_for_a_pending_qmi_switch_without_replaying_enable(self):
+        for supported, completed in ((True, False), (False, False), (True, True)):
+            with self.subTest(supported=supported, completed=completed):
+                self.observed['devices']['modem-a']['uim_reset_supported'] = supported
+                task = self.store.schedule('modem-a', 'target-card', 'reader', 'generation-a')
+                task = self.store.update(task['id'], 'profile_enabled',
+                                         bridge_request_id='request' if completed else '')
+                with patch.object(main, '_esim_restart_modem_bridge', new=AsyncMock(
+                        side_effect=main.HTTPException(503, 'fixture'))) as restart, \
+                        patch.object(lpa, 'profile_enable', new=AsyncMock()) as enable:
+                    await main._resume_persisted_esim_bridge(task)
+                restart.assert_awaited_once_with('modem-a', 'target-card',
+                                                 uim_reset=supported and not completed)
+                enable.assert_not_awaited()
+                self.assertFalse(main.hub.lpa_busy)
+
+    async def test_only_the_original_bridge_may_still_report_the_old_card_before_reset(self):
+        self.observed['devices']['modem-a']['uim_reset_supported'] = True
+        self.identity['iccid'] = 'old-card'
+        for state in ('profile_enabled', 'bridge_recovery'):
+            with self.subTest(state=state):
+                task = self.store.schedule('modem-a', 'target-card', 'reader', 'generation-a')
+                task = self.store.update(task['id'], state, uim_reset=True,
+                                         source_bridge_generation='original')
+                with patch.object(main, '_resume_persisted_esim_bridge', new=AsyncMock()) as resume:
+                    self.identity['bridge_generation'] = 'original'
+                    await main._advance_esim_cellular_recovery(task)
+                    self.identity['bridge_generation'] = 'replacement'
+                    await main._advance_esim_cellular_recovery(task)
+                resume.assert_awaited_once_with(task)
+                self.assertEqual(self.store.latest('modem-a')['error_code'], 'profile_changed')
+
     async def test_unreadable_subscription_keeps_existing_flight_pause_without_bridge_loop(self):
         task = self.store.schedule('modem-a', 'target-card', 'reader', 'generation-a')
         self.store.update(task['id'], 'waiting_flight_mode', bridge_request_id='request')
