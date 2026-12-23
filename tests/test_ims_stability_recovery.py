@@ -58,6 +58,22 @@ class PeerReauthTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
 
 
+class IMSProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_udp_preserves_diagnostics_without_sending_or_recording_a_probe(self):
+        with patch.object(ims_recovery.cfg, "get_settings", return_value={"proxy_udp_check": False}), \
+                patch.object(ims_recovery.engine, "container_runtime", return_value={"container_id": "gen"}), \
+                patch.object(ims_recovery.engine, "capture_diagnostics") as capture, \
+                patch.object(ims_recovery.egress, "line_country", return_value="gb"), \
+                patch.object(ims_recovery.egress, "status", return_value={
+                    "exits": {"gb": {"ready": True, "proxy_port": 1080}}}), \
+                patch.object(ims_recovery.egress, "test_udp_proxy") as probe, \
+                patch.object(stability, "event") as event:
+            await ims_recovery._evidence("7", {}, "gen")
+        capture.assert_called_once()
+        probe.assert_not_called()
+        event.assert_not_called()
+
+
 class IMSRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         ims_recovery._attempts.clear()

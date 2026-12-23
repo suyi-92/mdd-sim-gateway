@@ -3,6 +3,7 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -26,6 +27,21 @@ def tearDownModule():
 
 
 class DeletedCardSuppressionTests(unittest.TestCase):
+    def test_parallel_deletions_preserve_both_changes(self):
+        ready = threading.Barrier(2)
+
+        def delete(iid):
+            ready.wait(timeout=5)
+            config.delete_instance(iid)
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.multiple(config, DATA_DIR=temp, CONFIG_PATH=str(Path(temp) / "config.yaml")):
+            for iid in ("one", "two"):
+                config.upsert_instance({"id": iid})
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                list(workers.map(delete, ("one", "two")))
+            self.assertEqual(config.list_instances(), [])
+
     def test_deleted_inserted_card_stays_suppressed_until_physical_removal(self):
         with tempfile.TemporaryDirectory() as temp:
             config_path = str(Path(temp) / "config.yaml")
@@ -251,6 +267,81 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
 
         suppress.assert_not_called()
         start.assert_awaited_once_with("2")
+
+
+class CardRemovalRaceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.inst = {"id": "line", "iccid": "fixture-card", "enabled": True}
+        self.entry = {"name": "reader", "index": 0, "present": True,
+                      "matched": "line", "iccid": "fixture-card"}
+        self.enterContext(patch.object(main, "hub", main.Hub()))
+        self.enterContext(patch.object(main, "_background_tasks", set()))
+        main.hub.cards["reader"] = self.entry
+        main.hub.broadcast = AsyncMock()
+        main.hub.drop_ami = AsyncMock()
+        self.enterContext(patch.object(config, "get_instance", return_value=self.inst))
+        self.enterContext(patch.object(config, "unsuppress_card"))
+        self.running = self.enterContext(patch.object(engine, "is_running", return_value=True))
+        self.stop = self.enterContext(patch.object(engine, "stop"))
+
+    async def test_removal_during_start_queues_stop_until_the_line_is_unlocked(self):
+        lock = main.hub.instance_locks["line"] = asyncio.Lock()
+        async with lock:
+            self.running.return_value = False
+            await asyncio.wait_for(main._on_card_remove(self.entry), timeout=1)
+            self.assertFalse(main.hub.cards["reader"]["present"])
+            self.stop.assert_not_called()
+            self.running.return_value = True
+        await asyncio.gather(*main._background_tasks)
+        self.stop.assert_called_once_with("line")
+        main.hub.drop_ami.assert_awaited_once_with("line")
+        events = [call.args[0] for call in main.hub.broadcast.await_args_list]
+        self.assertEqual(events[0]["event"], "card_removed")
+        self.assertEqual(events[1]["state"], "NO_CARD")
+
+    async def test_reinsertion_supersedes_a_queued_removal(self):
+        lock = main.hub.instance_locks["line"] = asyncio.Lock()
+        async with lock:
+            await main._on_card_remove(self.entry)
+            with patch.object(main.usbreader, "port_for_index", return_value=None), \
+                    patch.object(main, "_find_running_by_reader", return_value=self.inst), \
+                    patch.object(engine, "read_run_json", return_value={"state": "READY"}), \
+                    patch.object(main, "_draft_needs_card_read", return_value=False), \
+                    patch.object(main, "_auto_start_hotplugged_line", new=AsyncMock()):
+                await main._on_card_insert_locked("reader", 0)
+        await asyncio.gather(*main._background_tasks)
+        self.stop.assert_not_called()
+        self.assertTrue(main.hub.cards["reader"]["present"])
+        main.hub.broadcast.assert_not_awaited()
+
+    async def test_retirement_contention_retries_and_freezes_only_on_persistent_failure(self):
+        busy = main.engine_retirement.RetirementError("busy")
+        for retry in (True, busy):
+            with self.subTest(retry=retry):
+                self.stop.reset_mock()
+                self.stop.side_effect = [busy, retry]
+                await main._on_card_remove(self.entry)
+                await asyncio.gather(*main._background_tasks)
+                self.assertEqual(self.stop.call_count, 2)
+                if retry is True:
+                    self.assertEqual(main.hub.status_cache["line"]["state"], "NO_CARD")
+                else:
+                    self.assertEqual(main.hub.health_for("line")["frozen_code"], "shutdown_pending")
+                    self.assertNotIn("line", main.hub.status_cache)
+
+    async def test_manual_start_rechecks_card_after_the_final_await(self):
+        main.hub.drop_ami.side_effect = lambda iid: main.hub.cards.clear()
+        with patch.object(main, "_refresh_instance_reader_binding", return_value=self.inst), \
+                patch.object(main, "_card_identity_mismatch", return_value=None), \
+                patch.object(main, "_preflight_pin", new=AsyncMock(return_value={"ok": True})), \
+                patch.object(config, "get_settings", return_value={}), \
+                patch.object(main, "_reader_port_for_instance", return_value=None), \
+                patch.object(main, "_reader_index_for_instance", return_value=None), \
+                patch.object(main, "_start_engine_checked") as start:
+            with self.assertRaises(main.HTTPException) as raised:
+                await main._start_instance("line")
+        self.assertEqual(raised.exception.detail["code"], "no_card")
+        start.assert_not_called()
 
 
 class BackgroundStartGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -509,6 +600,44 @@ class StatusActivityTests(unittest.TestCase):
         self.assertFalse(status["activity"]["automatic"])
         self.assertIn("PIN", status["activity"]["next"])
         main.hub.health.pop("pin-test", None)
+
+
+class ShutdownPendingPollTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(main, "hub", main.Hub()))
+        self.inst = {"id": "pending", "enabled": True}
+        main.hub.runtime.get = AsyncMock(return_value={"running": True, "container_id": "generation"})
+        main.hub.ami_for = AsyncMock()
+        main.hub.broadcast = AsyncMock()
+        self.enterContext(patch.object(config, "get_settings", return_value={"proxy_udp_check": False}))
+        self.enterContext(patch.object(main.stability, "sample"))
+        self.enterContext(patch.object(main, "_record_line_state", new=AsyncMock()))
+        self.compute = self.enterContext(patch.object(main.status_mod, "compute", new=AsyncMock()))
+        self.hold = self.enterContext(patch.object(main.ims_recovery, "hold", new=AsyncMock()))
+
+    async def test_pending_skips_identity_learning_keepalive_and_ims_recovery(self):
+        main._mark_shutdown_pending("pending")
+        self.compute.return_value = {"state": "OK", "detail": {}}
+        with patch.object(main, "learn_msisdn", new=AsyncMock()) as learn, \
+                patch.object(main, "_verify_ims_msisdn", new=AsyncMock()) as verify, \
+                patch.object(main, "_maybe_run_keepalive", new=AsyncMock()) as keepalive:
+            await main._poll_instance_status(self.inst)
+            for action in (learn, verify, keepalive, self.hold):
+                action.assert_not_called()
+        self.assertEqual(main.hub.status_cache["pending"]["reason_code"], "shutdown_pending")
+
+    async def test_stop_failure_during_ims_hold_wins_over_reg_unanswered(self):
+        async def stop_failed(*args):
+            main._mark_shutdown_pending("pending")
+            return True
+
+        self.compute.return_value = {"state": "REGISTERING", "reason_code": "reg_unanswered", "detail": {}}
+        self.hold.side_effect = stop_failed
+        await main._poll_instance_status(self.inst)
+        self.hold.assert_awaited_once()
+        published = main.hub.broadcast.await_args.args[0]
+        self.assertTrue(published["frozen"])
+        self.assertEqual(published["reason_code"], "shutdown_pending")
 
 
 class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):

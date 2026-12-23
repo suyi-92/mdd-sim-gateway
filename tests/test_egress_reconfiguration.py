@@ -164,7 +164,8 @@ class ApplyChangedExitTests(unittest.IsolatedAsyncioTestCase):
                                        invalidate=Mock())
         for patcher in [
             patch.multiple(main.hub, egress_updates={"1": self.ticket}, egress_rebuilding=set(),
-                           health={}, _learning=set(), runtime=self.runtime),
+                           health={}, _learning=set(), runtime=self.runtime, hotplug_epochs={"1": 4},
+                           manual_stops=set(), hotplug_pending={}),
             patch.object(main.cfg, "get_instance", return_value=INST),
             patch.object(main.cfg, "get_settings", return_value=self.settings),
             patch.object(main, "_line_auto_start_allowed", return_value=(True, "")),
@@ -177,7 +178,7 @@ class ApplyChangedExitTests(unittest.IsolatedAsyncioTestCase):
     async def test_rebuild_uses_the_public_start_preflight(self):
         await main._apply_changed_country_exit("1", self.ticket)
         self.start.assert_awaited_once_with("1", health_reason="maintenance_rebuild",
-                                            engine_reason="country-exit-updated")
+                                            engine_reason="country-exit-updated", automatic_epoch=4)
         self.assertFalse(main.hub.egress_updates)
         self.runtime.invalidate.assert_called_once_with("1")
 
@@ -217,6 +218,39 @@ class ApplyChangedExitTests(unittest.IsolatedAsyncioTestCase):
             await main._apply_changed_country_exit("1", self.ticket)
         self.start.assert_not_awaited()
         self.assertNotIn("1", main.hub.egress_updates)
+
+    async def test_stop_and_delete_cancel_a_rebuild_during_inspect(self):
+        for reason in ("user_requested", "line_deleted"):
+            main.hub.egress_updates["1"] = self.ticket
+            self.runtime.get.side_effect = lambda *a, **kw: (
+                main._cancel_automatic_start("1", reason) or {"running": False})
+            await main._apply_changed_country_exit("1", self.ticket)
+            self.start.assert_not_awaited()
+            self.assertNotIn("1", main.hub.egress_updates)
+
+    async def test_cancelled_start_drops_only_its_ticket_without_freezing(self):
+        self.start.side_effect = main.HTTPException(409, {"code": "recovery_cancelled"})
+        await main._apply_changed_country_exit("1", self.ticket)
+        self.assertNotIn("1", main.hub.egress_updates)
+        self.assertIsNone(main.hub.health["1"]["frozen_code"])
+        self.assertEqual(self.ticket["retry_at"], 0)
+
+    async def test_terminal_failures_preserve_the_shutdown_or_carrier_reason(self):
+        for exc, code, reason in (
+                (main.engine_retirement.RetirementError("busy"), "shutdown_pending",
+                 "Engine shutdown is incomplete."),
+                (main.HTTPException(422, {"code": egress.EPDG_PLACEHOLDER}),
+                 egress.EPDG_PLACEHOLDER, main.status_mod.REASONS[egress.EPDG_PLACEHOLDER])):
+            with self.subTest(code=code):
+                main.hub.egress_updates["1"] = self.ticket
+                self.start.side_effect = exc
+                await main._apply_changed_country_exit("1", self.ticket)
+                self.assertNotIn("1", main.hub.egress_updates)
+                self.assertEqual(self.ticket["retry_at"], 0)
+                health = main.hub.health["1"]
+                self.assertEqual(health["frozen_code"], code)
+                self.assertEqual(health["frozen_reason"], reason)
+                self.assertIsNone(health["next_retry_at"])
 
     async def test_wrong_pin_does_not_enter_an_automatic_retry_loop(self):
         self.start.side_effect = main.HTTPException(409, {"code": "pin_invalid"})

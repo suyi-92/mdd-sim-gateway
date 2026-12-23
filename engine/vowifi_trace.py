@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -209,9 +210,23 @@ class Recorder:
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         self.log_lock = threading.Lock()
 
-    def emit(self, name, value):
-        with self.log_lock:
-            append_record(self.root / (name + '.jsonl'), {'session': self.request['session'], **value})
+    @contextmanager
+    def _session_write(self):
+        # Control must not rotate the files between checking request.json and writing.
+        with self.log_lock, (self.root / '.session.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            yield
+
+    def _session_still_active(self, session):
+        request = active_request(read_json(self.root / 'request.json'))
+        return request is not None and request['session'] == session
+
+    def emit(self, name, value, session):
+        with self._session_write():
+            if not self._session_still_active(session):
+                return False
+            append_record(self.root / (name + '.jsonl'), {**value, 'session': session})
+            return True
 
     def command(self, item):
         name, args = item
@@ -223,13 +238,14 @@ class Recorder:
             return name, None
 
     def sample(self):
+        request = self.request
+        session, salt = request['session'], request['salt']
         values = dict(self.pool.map(self.command, [
             ('registration', ['asterisk', '-rx', 'pjsip show registrations']),
             ('sockets', ['ss', '-H', '-nta']),
             ('xfrm', ['ip', '-s', 'xfrm', 'state', 'list', 'nokeys']),
             ('addresses', ['ip', '-6', '-o', 'addr', 'show', 'dev', 'ipsec0']),
         ]))
-        salt = self.request['salt']
         runtime = read_json(self.run_dir / 'swu_status.json')
         state = runtime.get('state')
         sample = {'kind': 'snapshot', 'ts': int(time.time()),
@@ -259,17 +275,23 @@ class Recorder:
             sample['xfrm_errors'] = counters
         except (OSError, ValueError):
             sample['unavailable'].append('xfrm_errors')
-        self.emit('snapshots', sample)
-        self.last_sample = sample['ts']
-        self.status(True, sample['unavailable'])
+        if self.emit('snapshots', sample, session=session):
+            self.last_sample = sample['ts']
+            self.status(True, sample['unavailable'], session=session)
 
-    def status(self, active, unavailable=()):
-        write_private(self.root / 'status.json', {
-            'session': self.request['session'], 'active': active, 'updated_at': int(time.time()),
-            'last_sample': self.last_sample, 'packets': self.packet_count,
-            'packet_dropped': self.packet_dropped, 'unavailable': list(unavailable),
-            'packet_capture': 'running' if self.capture and self.capture.poll() is None else 'waiting',
-        })
+    def status(self, active, unavailable=(), *, session):
+        with self._session_write():
+            if active:
+                if not self._session_still_active(session):
+                    return
+            elif read_json(self.root / 'request.json').get('session') != session:
+                return
+            write_private(self.root / 'status.json', {
+                'session': session, 'active': active, 'updated_at': int(time.time()),
+                'last_sample': self.last_sample, 'packets': self.packet_count,
+                'packet_dropped': self.packet_dropped, 'unavailable': list(unavailable),
+                'packet_capture': 'running' if self.capture and self.capture.poll() is None else 'waiting',
+            })
 
     def stop_capture(self):
         if self.capture:
@@ -286,6 +308,8 @@ class Recorder:
             self.capture_thread = None
 
     def ensure_capture(self):
+        request = self.request
+        session, salt = request['session'], request['salt']
         try:
             index = Path('/sys/class/net/ipsec0/ifindex').read_text().strip()
         except OSError:
@@ -304,11 +328,12 @@ class Recorder:
         except OSError:
             return
         process = self.capture
-        salt = self.request['salt']
         def consume():
             try:
                 for line in process.stdout:
                     value = packet(line, salt)
+                    if self.capture is not process:
+                        break
                     if value is None:
                         continue
                     second, count = self.packet_window
@@ -318,7 +343,8 @@ class Recorder:
                     if count > 50:
                         self.packet_dropped += 1
                         continue
-                    self.emit('packets', value)
+                    if not self.emit('packets', value, session=session):
+                        break
                     self.packet_count += 1
             finally:
                 process.stdout.close()
@@ -329,7 +355,7 @@ class Recorder:
         self.marker.unlink(missing_ok=True)
         self.stop_capture()
         if self.request:
-            self.status(False)
+            self.status(False, session=self.request['session'])
             self.request = None
 
     def run(self):
@@ -347,6 +373,7 @@ class Recorder:
                         self.finish()
                         self.request = request
                         self.packet_count = self.packet_dropped = self.last_sample = 0
+                        self.packet_window = (0, 0)
                         self.monotonic_end = time.monotonic() + min(MAX_SECONDS, request['expires_at'] - time.time())
                         write_private(self.marker, f"{request['expires_at']} {request['salt']} {request['session']}\n")
                         next_sample = 0

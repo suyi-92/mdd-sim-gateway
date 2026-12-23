@@ -32,6 +32,35 @@ def dns_answer(*addresses: str) -> bytes:
 
 
 class AddressClassificationTests(unittest.TestCase):
+    def test_synthetic_answers_are_unusable_but_do_not_prove_a_carrier_placeholder(self):
+        for address in ("198.18.0.23", "198.19.255.254", "::ffff:198.18.0.23"):
+            with self.subTest(address=address):
+                self.assertTrue(vowifi_support.is_fake_ip_address(address))
+                self.assertFalse(vowifi_support.placeholder_epdg_address(address))
+                self.assertTrue(vowifi_support.unusable_epdg_address(address))
+        for addresses, support, answer in [
+                (["198.18.0.23"], "error", "unresolved"),
+                (["127.0.0.1", "198.18.0.23"], "error", "unresolved"),
+                (["198.18.0.23", "203.0.113.9"], "ok", "ok")]:
+            infos = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", (ip, 0)) for ip in addresses]
+            with patch.object(socket, "getaddrinfo", return_value=infos):
+                self.assertEqual(vowifi_support.lookup("epdg.example"), support)
+                self.assertEqual(status.epdg_answer("epdg.example"), answer)
+
+    def test_fake_ip_during_draft_promotion_leaves_support_unknown_and_line_enabled(self):
+        draft = {"id": "7", "provisioning_state": "draft", "name": "fixture",
+                 "imsi": "001010000000001", "mcc": "001", "mnc": "01"}
+        infos = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("198.18.0.23", 0))]
+        with patch.object(socket, "getaddrinfo", return_value=infos), \
+                patch.object(vowifi_support, "_cache", {}), \
+                patch.object(main, "_hardware_imei_for_card", return_value=("", "usb", "reader")), \
+                patch.object(main.cfg, "upsert_instance", side_effect=lambda line, **kw: line), \
+                patch.object(egress, "publish"):
+            promoted = main._auto_promote_card_draft(draft, {}, [])
+            self.assertTrue(promoted["enabled"])
+            self.assertEqual(vowifi_support.assess("001", "01")["status"], vowifi_support.UNKNOWN)
+            self.assertEqual(vowifi_support.cached(vowifi_support.epdg_fqdn("001", "01")), "error")
+
     def test_placeholders_are_unusable_and_real_or_lab_addresses_are_not(self):
         for address in ("127.0.0.1", "127.1.2.3", "0.0.0.0", "0.1.2.3", "169.254.1.1",
                         "224.0.0.1", "255.255.255.255", "240.0.0.1", "::1", "::",
@@ -50,6 +79,18 @@ class AddressClassificationTests(unittest.TestCase):
 
 
 class SocksResolveTests(unittest.TestCase):
+    def test_synthetic_dns_and_literal_fail_without_a_carrier_verdict(self):
+        for method, args in (
+                (egress.ensure_line, ({"epdg": "198.18.0.23"}, {})),
+                (egress.require_usable_epdg_literal, ("198.18.0.23",)),
+                (egress._dns_ipv4_answer, (dns_answer("198.18.0.23"), TXID)),
+                (egress._dns_ipv4_answer, (dns_answer("127.0.0.1", "198.18.0.23"), TXID))):
+            with self.subTest(method=method), self.assertRaises(egress.EgressError) as error:
+                method(*args)
+            self.assertNotIsInstance(error.exception, egress.EpdgPlaceholderError)
+        self.assertEqual(egress._dns_ipv4_answer(dns_answer("198.18.0.23", "203.0.113.9"), TXID),
+                         "203.0.113.9")
+
     def test_a_loopback_only_answer_is_a_placeholder_not_an_address(self):
         with self.assertRaises(egress.EpdgPlaceholderError) as raised:
             egress._dns_ipv4_answer(dns_answer("127.0.0.1"), TXID)

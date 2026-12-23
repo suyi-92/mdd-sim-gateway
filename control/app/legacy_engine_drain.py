@@ -80,25 +80,42 @@ def legacy_asterisk(table):
     return table[1].started, ast[0], table[ast[0]].started
 
 
+def verify_launchers(table, verified):
+    for pid, proc in table.items():
+        if pid == os.getpid():
+            continue
+        if any(b"/entrypoint.sh" in arg or b"swu_ike.py" in arg for arg in proc.argv):
+            known = verified.get(pid)
+            if not known or (known.started, known.argv) != (proc.started, proc.argv):
+                raise RuntimeError("unverified legacy SWu launcher")
+
+
 def drain():
     table = processes()
     generation = legacy_asterisk(table)
     shells = {pid: proc for pid, proc in table.items() if proc.parent == 1
-              and proc.argv[:2] in ([b"/bin/bash", b"/entrypoint.sh"], [b"bash", b"/entrypoint.sh"])}
+              and [arg for arg in proc.argv if arg] in (
+                  [b"/bin/bash", b"/entrypoint.sh"], [b"bash", b"/entrypoint.sh"])}
+    init = table[1]
     suspended = {}
     try:
         suspend(shells, suspended)
         # Stop new IKE/P-CSCF work while leaving its TUN and Asterisk alive.
         table = processes()
         ike = {pid: proc for pid, proc in table.items()
-               if b"/usr/local/bin/swu_ike.py" in proc.argv[:4]}
+               if os.path.basename(proc.argv[0]) == b"python3"
+               and (proc.argv[1:2] == [b"/usr/local/bin/swu_ike.py"]
+                    or proc.argv[1:3] == [b"-u", b"/usr/local/bin/swu_ike.py"])}
         parents = {pid: proc for pid, proc in ike.items() if proc.parent not in ike}
         if any(proc.parent not in shells for proc in parents.values()):
             raise RuntimeError("unverified legacy SWu launcher")
         suspend(parents, suspended)
         # An already dispatched P-CSCF CLI operation must finish before module unload.
-        if legacy_asterisk(processes()) != generation:
+        table = processes()
+        if legacy_asterisk(table) != generation:
             raise RuntimeError("legacy Asterisk generation changed")
+        verified = {1: init, **shells, **ike}
+        verify_launchers(table, verified)
         module = "res_pjsip_outbound_registration.so"
         if module.encode() in run("asterisk", "-rx", "module show like " + module):
             run("asterisk", "-rx", "module unload " + module, timeout=40)
@@ -121,13 +138,12 @@ def drain():
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             current = processes()
+            verify_launchers(current, verified)
             interfaces = os.listdir("/sys/class/net")
             if "lo" not in interfaces:
                 raise RuntimeError("legacy loopback interface unavailable")
             if (not any(pid in current and current[pid].started == proc.started
                         for pid, proc in {**shells, **ike}.items())
-                    and not any(b"/usr/local/bin/swu_ike.py" in proc.argv[:4]
-                                for proc in current.values())
                     and os.environ.get("SWU_IFACE", "ipsec0") not in interfaces):
                 if legacy_asterisk(current) != generation or not xfrm_clear():
                     raise RuntimeError("legacy namespace changed during shutdown")

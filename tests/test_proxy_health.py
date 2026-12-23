@@ -88,6 +88,18 @@ class ProxyMonitorTests(unittest.IsolatedAsyncioTestCase):
     async def refresh(self, **kw):
         return await self.monitor.refresh(self.context, lambda: self.current, **kw)
 
+    async def test_probe_cause_distinguishes_silence_from_relay_errors_and_expires(self):
+        for error, cause in ((egress.UdpProbeUnanswered(), "unanswered"),
+                             (ConnectionRefusedError(), "relay_error"),
+                             (egress.EgressError(), "relay_error"),
+                             (RuntimeError(), None), (None, None)):
+            with self.subTest(error=error), patch.object(egress, "test_udp_proxy", side_effect=error):
+                result = await self.refresh()
+                self.assertEqual(result["cause"], cause)
+                self.assertEqual(self.monitor.snapshot(self.context)["cause"], cause)
+                self.age(proxy_health.MAX_AGE + 1)
+                self.assertIsNone(self.monitor.snapshot(self.context)["cause"])
+
     async def test_two_separate_failed_rounds_warn_and_a_success_clears(self):
         with patch.object(egress, "test_udp_proxy", side_effect=egress.EgressError("secret")) as probe:
             first = await self.refresh()

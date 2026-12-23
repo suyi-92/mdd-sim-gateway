@@ -3,7 +3,7 @@ import asyncio
 import time
 from pathlib import Path
 
-from . import config as cfg, egress, engine, stability
+from . import config as cfg, egress, engine, proxy_health, stability
 
 REGISTER_WAIT = 160.0  # PJSIP timer B is 128 seconds; allow the complete transaction.
 ASTERISK_WAIT = 200.0
@@ -17,6 +17,8 @@ async def _evidence(iid, inst, generation):
             return
         await asyncio.to_thread(engine.capture_diagnostics, iid, inst,
                                 str(Path(cfg.DATA_DIR) / "instances" / iid), "ims-soft-recovery")
+        if not proxy_health.enabled(cfg.get_settings()):
+            return
         country = egress.line_country(inst)
         state = (egress.status().get("exits") or {}).get(country) or {}
         revision = state.get("config_revision")
@@ -29,6 +31,8 @@ async def _evidence(iid, inst, generation):
                 latency, ok = 0, False
             current = (egress.status().get("exits") or {}).get(country) or {}
             after = await asyncio.to_thread(engine.container_runtime, iid)
+            if not proxy_health.enabled(cfg.get_settings()):
+                return
             stability.event(iid, "exit_probe", inst=inst, exit_ready=ok, elapsed_ms=int(latency),
                             exit_revision=revision, container_ref=stability._writer.fingerprint(generation),
                             config_matches=current.get("config_revision") == revision

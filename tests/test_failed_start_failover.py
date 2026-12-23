@@ -95,6 +95,18 @@ class FailedStartFailoverTests(unittest.IsolatedAsyncioTestCase):
         self.reselect.assert_not_called()
         self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
 
+    async def test_disabling_udp_during_io_discards_results_before_attribution(self):
+        def disable(*args, **kwargs):
+            self.settings["proxy_udp_check"] = False
+            raise egress.EgressError("relay failure")
+
+        self.probe.side_effect = disable
+        verdict = await main._judge_failed_start_exit(self.inst["id"], self.inst)
+        self.probe.assert_called_once()
+        self.assertEqual(verdict, main.failover.HOLD)
+        self.assertNotIn(self.inst["id"], main.hub.exit_ledgers)
+        self.reselect.assert_not_called()
+
     async def test_disabled_udp_check_never_probes_or_blames_the_exit(self):
         self.settings["proxy_udp_check"] = False
         for _ in range(4):

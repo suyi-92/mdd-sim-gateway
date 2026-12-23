@@ -59,23 +59,32 @@ _THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
 
-def unusable_epdg_address(address) -> bool:
-    """True when an address can never be a carrier's ePDG on the public internet.
-
-    Some carriers keep the standard ePDG name in their zone but point it at 127.0.0.1 (3HK,
-    issue #277) to say "no public ePDG". Handing such an answer to the engine makes it send
-    IKE into the loopback of whatever box relays it, and the line reports an ePDG that "did
-    not answer" -- which also reads as a broken exit. Private ranges are deliberately allowed:
-    a lab or operator-internal ePDG on a LAN is legitimate in direct mode.
-    """
+def _epdg_address_issue(address) -> str | None:
     try:
         ip = ipaddress.ip_address(str(address).strip())
     except ValueError:
-        return True
+        return "invalid"
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
-                or ip.is_reserved or ip in _THIS_NETWORK or ip in _FAKE_IP_NETWORK)
+    if ip in _FAKE_IP_NETWORK:
+        return "fake_ip"
+    # Private LAN gateways are valid in direct mode.
+    if (ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+            or ip.is_reserved or ip in _THIS_NETWORK):
+        return "placeholder"
+    return None
+
+
+def is_fake_ip_address(address) -> bool:
+    return _epdg_address_issue(address) == "fake_ip"
+
+
+def placeholder_epdg_address(address) -> bool:
+    return _epdg_address_issue(address) == "placeholder"
+
+
+def unusable_epdg_address(address) -> bool:
+    return _epdg_address_issue(address) is not None
 
 
 # Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN
@@ -107,8 +116,10 @@ def lookup(fqdn: str) -> str:
     except OSError:
         return "error"
     addresses = {info[4][0] for info in infos}
-    if addresses and all(unusable_epdg_address(addr) for addr in addresses):
+    if addresses and all(placeholder_epdg_address(addr) for addr in addresses):
         return "placeholder"
+    if addresses and all(unusable_epdg_address(addr) for addr in addresses):
+        return "error"
     return "ok"
 
 

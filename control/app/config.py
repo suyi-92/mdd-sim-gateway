@@ -665,10 +665,11 @@ def update_settings(patch: dict) -> dict:
             patch[channel] = clean_notification_events(patch[channel])
     if "max_sim_lines" in patch:
         patch["max_sim_lines"] = validate_sim_line_limit(patch["max_sim_lines"])
-    data = load()
-    data["settings"].update(patch)
-    save(data)
-    return load()["settings"]
+    with _lock:
+        data = load()
+        data["settings"].update(patch)
+        save(data)
+        return load()["settings"]
 
 
 def list_instances() -> list:
@@ -1045,20 +1046,22 @@ def clear_pin(iid: str) -> bool:
     """Delete the saved SIM PIN for an instance. Returns True if a PIN was removed. The
     line will then require the PIN to be re-entered before it can start again (used by the
     'Delete saved PIN' action and by wrong-PIN / PIN-removed handling)."""
-    data = load()
-    inst = data["instances"].get(str(iid))
-    if not inst:
-        return False
-    had = bool(inst.get("pin"))
-    inst["pin"] = ""
-    save(data)
-    return had
+    with _lock:
+        data = load()
+        inst = data["instances"].get(str(iid))
+        if not inst:
+            return False
+        had = bool(inst.get("pin"))
+        inst["pin"] = ""
+        save(data)
+        return had
 
 
 def delete_instance(iid: str):
-    data = load()
-    data["instances"].pop(str(iid), None)
-    save(data)
+    with _lock:
+        data = load()
+        data["instances"].pop(str(iid), None)
+        save(data)
 
 
 def _card_fingerprint(iccid: str) -> str:
@@ -1070,24 +1073,26 @@ def suppress_card_until_removal(iccid: str) -> None:
     """Do not auto-create a deleted line again while that same card remains inserted."""
     if not str(iccid or "").strip():
         return
-    data = load()
-    internal = data.setdefault("internal", {})
-    suppressed = set(internal.get("suppressed_cards") or [])
-    suppressed.add(_card_fingerprint(iccid))
-    internal["suppressed_cards"] = sorted(suppressed)
-    save(data)
+    with _lock:
+        data = load()
+        internal = data.setdefault("internal", {})
+        suppressed = set(internal.get("suppressed_cards") or [])
+        suppressed.add(_card_fingerprint(iccid))
+        internal["suppressed_cards"] = sorted(suppressed)
+        save(data)
 
 
 def unsuppress_card(iccid: str) -> None:
     """A physical removal completes deletion; a later insertion may auto-provision again."""
     if not str(iccid or "").strip():
         return
-    data = load()
-    internal = data.setdefault("internal", {})
-    suppressed = set(internal.get("suppressed_cards") or [])
-    suppressed.discard(_card_fingerprint(iccid))
-    internal["suppressed_cards"] = sorted(suppressed)
-    save(data)
+    with _lock:
+        data = load()
+        internal = data.setdefault("internal", {})
+        suppressed = set(internal.get("suppressed_cards") or [])
+        suppressed.discard(_card_fingerprint(iccid))
+        internal["suppressed_cards"] = sorted(suppressed)
+        save(data)
 
 
 def card_auto_create_suppressed(iccid: str) -> bool:

@@ -8,8 +8,9 @@ import threading
 import time
 import unittest
 import zipfile
-from io import BytesIO
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO, StringIO
+from unittest.mock import Mock, patch
 
 from control.app import config, main, operations, vowifi_trace
 from control.app import authz, gate
@@ -117,7 +118,8 @@ class TraceLifecycleTests(unittest.TestCase):
             for _ in range(2):
                 recorder = worker.Recorder(root, run)
                 def sample():
-                    recorder.emit('snapshots', {'kind': 'snapshot', 'ts': int(time.time()), 'registration': 'Registered'})
+                    recorder.emit('snapshots', {'kind': 'snapshot', 'ts': int(time.time()),
+                                                'registration': 'Registered'}, session=SESSION)
                     recorder.stop.set()
                 with patch.object(recorder, 'sample', side_effect=sample), patch.object(recorder, 'ensure_capture'):
                     recorder.run()
@@ -143,6 +145,7 @@ class TraceLifecycleTests(unittest.TestCase):
             root=Path(temp)
             recorder=worker.Recorder(root,root)
             recorder.request=request(int(time.time()))
+            worker.write_private(root/'request.json', recorder.request)
             commands=[]
             def execute(command):
                 commands.append(command[1]);return command[0], ''
@@ -153,6 +156,73 @@ class TraceLifecycleTests(unittest.TestCase):
             self.assertFalse(any('send register' in ' '.join(command) or 'logger on' in ' '.join(command) for command in commands))
             text=(root/'snapshots.jsonl').read_text()
             self.assertNotIn(SALT,text)
+
+    def test_replacement_drops_inflight_sample_packet_and_old_status(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp):
+            old = vowifi_trace.start('2', 15)['session']
+            root = vowifi_trace.directory('2')
+            recorder = worker.Recorder(root, Path(temp) / 'run')
+            self.addCleanup(recorder.pool.shutdown)
+            recorder.request = worker.read_json(root / 'request.json')
+            paused = threading.Barrier(3, timeout=5)
+            resume = threading.Event()
+
+            def command(item):
+                if item[0] == 'registration':
+                    paused.wait()
+                    resume.wait(5)
+                return item[0], ''
+
+            def packet(line, salt):
+                paused.wait()
+                resume.wait(5)
+                return {'kind': 'packet', 'ts': 1}
+
+            capture = Mock(stdout=StringIO('packet\n'))
+            capture.poll.return_value = 0
+            with ThreadPoolExecutor(1) as pool, patch.object(recorder, 'command', command), \
+                    patch.object(worker, 'packet', packet), patch.object(recorder, 'emit', wraps=recorder.emit) as emit:
+                with patch.object(Path, 'read_text', return_value='1'), \
+                        patch.object(worker.subprocess, 'Popen', return_value=capture):
+                    recorder.ensure_capture()
+                sample = pool.submit(recorder.sample)
+                try:
+                    paused.wait()
+                    vowifi_trace.stop('2')
+                    new = vowifi_trace.start('2', 15)['session']
+                    recorder.request = worker.read_json(root / 'request.json')
+                    worker.write_private(root / 'status.json', {'session': new, 'active': True})
+                    vowifi_trace.mark('2', 'incoming_rang')
+                finally:
+                    resume.set()
+                sample.result(timeout=5)
+                recorder.capture_thread.join(timeout=5)
+                self.assertFalse(recorder.capture_thread.is_alive())
+                self.assertCountEqual([(c.args[0], c.kwargs['session']) for c in emit.call_args_list],
+                                      [('packets', old), ('snapshots', old)])
+            recorder.status(True, session=old)
+            recorder.status(False, session=old)
+            self.assertEqual(worker.read_json(root / 'status.json'), {'session': new, 'active': True})
+            self.assertEqual((recorder.packet_count, recorder.last_sample), (0, 0))
+            records = [json.loads(line) for path in root.glob('*.jsonl*') for line in path.read_text().splitlines()]
+            self.assertEqual([(r['session'], r['kind']) for r in records], [(new, 'mark')])
+
+    def test_bundle_excludes_old_session_from_current_and_rotated_logs(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, 'DATA_DIR', temp), \
+                patch.object(config, 'get_settings', return_value={}):
+            current = vowifi_trace.start('2', 15)['session']
+            root = vowifi_trace.directory('2')
+            old = json.dumps({'kind': 'sip', 'session': SESSION, 'ts': 1})
+            new = json.dumps({'kind': 'sip', 'session': current, 'ts': 2})
+            self.assertIsNone(vowifi_trace.export_line(old, expected_session=current))
+            self.assertEqual(json.loads(vowifi_trace.export_line(new, expected_session=current))['ts'], 2)
+            (root / 'sip.jsonl.1').write_text(old + '\n')
+            (root / 'sip.jsonl').write_text(old + '\n' + new + '\n')
+            vowifi_trace.stop('2')
+            with zipfile.ZipFile(BytesIO(operations.support_bundle({}))) as archive:
+                self.assertNotIn('logs/2-vowifi-trace-sip.jsonl.1', archive.namelist())
+                lines = archive.read('logs/2-vowifi-trace-sip.jsonl').splitlines()
+                self.assertEqual([json.loads(line)['session'] for line in lines], [current])
 
     def test_support_bundle_contains_only_exported_evidence_not_request_or_raw_files(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(config,'DATA_DIR',temp), patch.object(config,'get_settings',return_value={}):

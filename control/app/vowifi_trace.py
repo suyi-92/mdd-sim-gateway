@@ -1,6 +1,7 @@
 """Administrator-controlled, expiring VoWiFi evidence and closed-schema bundle export."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -100,13 +101,15 @@ def start(iid, minutes=60):
             raise ValueError('A recording is already active')
         root = directory(iid)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for name in ('sip', 'snapshots', 'packets', 'marks'):
-            for suffix in ('.jsonl', '.jsonl.1'):
-                (root / (name + suffix)).unlink(missing_ok=True)
-        (root / 'status.json').unlink(missing_ok=True)
-        now = int(time.time())
-        write_private(root / 'request.json', {'session': 'tr-' + secrets.token_hex(8),
-                      'salt': secrets.token_hex(32), 'created_at': now, 'expires_at': now + minutes * 60})
+        with (root / '.session.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for name in ('sip', 'snapshots', 'packets', 'marks'):
+                for suffix in ('.jsonl', '.jsonl.1'):
+                    (root / (name + suffix)).unlink(missing_ok=True)
+            (root / 'status.json').unlink(missing_ok=True)
+            now = int(time.time())
+            write_private(root / 'request.json', {'session': 'tr-' + secrets.token_hex(8),
+                          'salt': secrets.token_hex(32), 'created_at': now, 'expires_at': now + minutes * 60})
         return status(iid)
 
 
@@ -115,8 +118,10 @@ def stop(iid):
         root = directory(iid)
         request = read_json(root / 'request.json')
         if request:
-            request['expires_at'] = min(int(time.time()), int(request.get('expires_at') or 0))
-            write_private(root / 'request.json', request)
+            with (root / '.session.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                request['expires_at'] = min(int(time.time()), int(request.get('expires_at') or 0))
+                write_private(root / 'request.json', request)
         # Stop native SIP summaries immediately; the worker observes the request on its next tick.
         (root.parent.parent / 'run' / 'vowifi-trace.enabled').unlink(missing_ok=True)
         return status(iid)
@@ -167,7 +172,7 @@ def _clean(value, key='', depth=0):
     return None
 
 
-def export_line(line):
+def export_line(line, expected_session: str | None = None):
     """Reject arbitrary strings even if a corrupt recorder/manual file contains them."""
     try:
         record = json.loads(line)
@@ -176,6 +181,8 @@ def export_line(line):
     if not isinstance(record, dict) or not isinstance(record.get('kind'), str) or record['kind'] not in KINDS:
         return None
     if not isinstance(record.get('session'), str) or not SESSION.fullmatch(record['session']):
+        return None
+    if expected_session is not None and record['session'] != expected_session:
         return None
     if not isinstance(record.get('ts'), (int, float)) or isinstance(record['ts'], bool):
         return None

@@ -29,7 +29,7 @@ from copy import deepcopy
 from urllib.parse import unquote, urlsplit
 
 from . import config as cfg
-from .vowifi_support import epdg_fqdn, unusable_epdg_address
+from .vowifi_support import epdg_fqdn, is_fake_ip_address, placeholder_epdg_address, unusable_epdg_address
 from .egress_contract import current_status, socks_endpoint, proxy_fingerprint
 
 _HERE = os.path.dirname(__file__)
@@ -177,7 +177,7 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
     offset = 12
     for _ in range(questions):
         offset = skip_name(offset) + 4
-    placeholders = []
+    rejected = []
     for _ in range(answers):
         offset = skip_name(offset)
         if offset + 10 > len(message):
@@ -190,11 +190,13 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
             address = socket.inet_ntoa(value)
             if not unusable_epdg_address(address):
                 return address
-            placeholders.append(address)
+            rejected.append(address)
         offset += length
-    if placeholders:
+    if rejected and all(placeholder_epdg_address(address) for address in rejected):
         # The zone exists and answered, but only with a dummy (3HK publishes 127.0.0.1).
         raise EpdgPlaceholderError()
+    if rejected:
+        raise EgressError("ePDG DNS returned a synthetic address")
     raise EgressError("ePDG DNS response had no IPv4 address")
 
 
@@ -312,8 +314,10 @@ def resolve_ipv4_via_socks(proxy_url: str, name: str, timeout: float = 8.0) -> s
 
 def require_usable_epdg_literal(address: str) -> str:
     """A user-entered ePDG IP literal is honoured unless it can never be a carrier gateway."""
-    if unusable_epdg_address(address):
+    if placeholder_epdg_address(address):
         raise EpdgPlaceholderError(EPDG_UNROUTABLE_MESSAGE)
+    if unusable_epdg_address(address):
+        raise EgressError(EPDG_UNROUTABLE_MESSAGE)
     return address
 
 
@@ -669,7 +673,7 @@ def epdg_for(inst: dict) -> str:
         return explicit
     mcc = str(inst.get("mcc") or "").strip()
     mnc_value = inst.get("mnc")
-    mnc = str(mnc_value).zfill(2) if type(mnc_value) is int else str(mnc_value or "").strip()
+    mnc = str(mnc_value).zfill(2) if type(mnc_value) is int or mnc_value == "0" else str(mnc_value or "").strip()
     # MNC 00/000 is valid (for example 454-00); missing and all-zero are not synonyms.
     if (not re.fullmatch(r"[0-9]{3}", mcc) or mcc == "000"
             or not re.fullmatch(r"[0-9]{2,3}", mnc)):
@@ -986,6 +990,8 @@ def ensure_line(inst: dict, settings: dict, timeout: float = 18.0) -> dict:
     """
     proxy = settings.get("proxy") or {}
     selected_transport = transport()
+    if is_fake_ip_address(cfg.epdg_address(inst)):
+        raise EgressError(EPDG_UNROUTABLE_MESSAGE)
     publish(settings=settings)
     if not proxy.get("enabled", False):
         return {"ready": True, "mode": "legacy"}

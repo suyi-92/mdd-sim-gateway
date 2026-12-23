@@ -699,6 +699,42 @@ class ESimProfileSwitchControlTests(unittest.IsolatedAsyncioTestCase):
         start.assert_called_once()
         self.assertEqual(start.call_args.args[0]["id"], "1")
 
+    async def test_retirement_failure_rolls_back_only_confirmed_stopped_siblings(self):
+        lines = {iid: {"id": iid, "enabled": True, "imei_source_device_id": "modem-1"}
+                 for iid in ("one", "two")}
+
+        def save(update):
+            line = lines[update["id"]]
+            line.update(update)
+            return dict(line)
+
+        restored = []
+
+        def check_restart(inst, *_):
+            restored.append((inst["id"], all(line["enabled"] for line in lines.values())))
+
+        failure = main.engine_retirement.RetirementError("busy")
+        with patch.object(main.cfg, "list_instances", return_value=list(lines.values())), \
+                patch.object(main.cfg, "get_instance", side_effect=lines.get), \
+                patch.object(main.cfg, "get_settings", return_value={}), \
+                patch.object(main.cfg, "upsert_instance", side_effect=save), \
+                patch.object(main.engine, "is_running", return_value=True), \
+                patch.object(main.engine, "stop", side_effect=[True, failure]), \
+                patch.object(main.hub, "health", {}), \
+                patch.object(main.hub, "drop_ami", new=AsyncMock()), \
+                patch.object(main.egress, "publish") as publish, \
+                patch.object(main, "_start_engine_checked", side_effect=check_restart) as start:
+            with self.assertRaises(main.engine_retirement.RetirementError):
+                await main._esim_prepare_profile_switch("modem-1")
+            self.assertTrue(all(line["enabled"] for line in lines.values()))
+            publish.assert_called_once()
+            start.assert_called_once()
+            self.assertEqual(restored, [("one", True)])
+            health = main.hub.health_for("two")
+            self.assertEqual(health["frozen_code"], "shutdown_pending")
+            self.assertEqual(health["frozen_reason"], "Engine shutdown is incomplete.")
+            self.assertIsNone(health["next_retry_at"])
+
     async def test_successful_lpa_with_failed_recovery_reports_the_switch(self):
         """Recovery failure after a successful enable must not read as a failed switch.
 

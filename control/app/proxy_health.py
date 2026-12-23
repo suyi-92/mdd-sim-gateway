@@ -48,11 +48,12 @@ class Monitor:
             return None
         key = self.key(context)
         result = self.results.get(key)
-        value = {"state": "unknown", "checked_at": None}
+        value = {"state": "unknown", "checked_at": None, "cause": None}
         if result:
-            value = {name: result[name] for name in ("state", "checked_at")}
+            value = {name: result.get(name) for name in value}
             if time.monotonic() - result["completed"] > self.max_age(result):
                 value["state"] = "unknown"
+                value["cause"] = None
         # Preserve an established warning while its recheck runs.
         if key in self.tasks and value["state"] == "unknown":
             value["state"] = "checking"
@@ -83,12 +84,15 @@ class Monitor:
             # Selection can change while waiting for a worker as well as during I/O.
             if current_context() != context:
                 return None
+            cause = None
             try:
                 await asyncio.to_thread(egress.test_udp_proxy,
                                         context["proxy_host"], context["proxy_port"], 8.0)
                 verdict = "passed"
+            except egress.UdpProbeUnanswered:
+                verdict, cause = "failed", "unanswered"
             except (egress.EgressError, OSError):
-                verdict = "failed"
+                verdict, cause = "failed", "relay_error"
             except Exception:
                 # A local collector error is not evidence against the proxy. Raw errors
                 # may include endpoints/credentials and never leave this collector.
@@ -99,9 +103,10 @@ class Monitor:
             recent = time.monotonic() - previous.get("completed", float("-inf")) <= self.max_age(previous)
             failures = (previous.get("failures", 0) if recent else 0) + 1 if verdict == "failed" else 0
             state = ("failed" if failures >= FAILURES else "suspect") if failures else verdict
-            self.results[key] = {"state": state, "failures": failures,
+            self.results[key] = {"state": state, "failures": failures, "cause": cause,
                                  "checked_at": int(time.time()), "completed": time.monotonic()}
-            return {"state": state, "checked_at": self.results[key]["checked_at"], "checking": False}
+            return {"state": state, "checked_at": self.results[key]["checked_at"],
+                    "checking": False, "cause": cause}
 
     def prune(self, contexts):
         active = {self.key(value) for value in contexts if value is not None}

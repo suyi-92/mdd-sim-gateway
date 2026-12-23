@@ -445,6 +445,7 @@ BRIDGE_TERMINAL_FAILURE_ATTEMPTS = 3
 # Keep the force-kill fallback bounded below systemd's 90-second service stop timeout, but give
 # the child enough time to publish its stopped generation and release only its own channels.
 BRIDGE_STOP_GRACE_SECONDS = 75.0
+BRIDGE_REBUILD_QUEUE_TIMEOUT_SECONDS = 300.0
 BRIDGE_REBUILD_TIMEOUT_SECONDS = 45.0
 UIM_READY_TIMEOUT_SECONDS = 8.0
 ESIM_CELLULAR_RECOVERY_SECONDS = float(
@@ -1034,6 +1035,7 @@ class Orchestrator:
         # request id -> restart handshake. Separate request/status files let independent
         # modems switch profiles concurrently without overwriting a singleton document.
         self._bridge_restarts: dict[str, dict] = {}
+        self._bridge_restart_mono: dict[str, float] = {}
         for path in self.bridge_restart_status_dir.glob("*.json"):
             value = read_json(path)
             request_id = str(value.get("request_id") or "")
@@ -1325,7 +1327,8 @@ class Orchestrator:
                     continue
                 self.cellular_states.pop(device_id, None)
                 self.log(f"eSIM UIM reset completed for device {device_id}")
-            # Stop and QMI have independent deadlines. Persist the rebuild clock across spawn.
+            # Other modems may still need a full stop/UIM cycle before reconciliation.
+            self._bridge_restart_mono[request_id] = time.monotonic()
             self._bridge_restart_status(request, "resetting_uim" if uim_reset else "stopped",
                                         rebuild_started_at=time.time())
             if cellular_refresh:
@@ -1507,28 +1510,40 @@ class Orchestrator:
 
     def finish_bridge_restart_requests(self, present_ids: set[str]):
         """Advance stopped requests only when the replacement bridge is authoritative."""
-        now = time.time()
         for request_id, request in list(self._bridge_restarts.items()):
             state = str(request.get("state") or "")
             if state in {"channels_ready", "failed"}:
                 self._bridge_restarts.pop(request_id, None)
+                self._bridge_restart_mono.pop(request_id, None)
                 continue
             device_id = str(request.get("device_id") or "")
-            started = request.get("rebuild_started_at", request.get("started_at"))
-            if started is None or now - float(started) > BRIDGE_REBUILD_TIMEOUT_SECONDS:
-                self._bridge_restart_status(
-                    request, "failed", error="timed out rebuilding the VPCD bridge and SIM identity")
-                continue
             if device_id not in present_ids:
                 self._bridge_restart_status(
                     request, "failed", error="modem disappeared during bridge rebuild")
                 continue
             proc = self.bridges.get(device_id)
-            if not proc or proc.poll() is not None:
-                continue
-            if state != "spawned":
+            alive = proc is not None and proc.poll() is None
+            now, mono = time.time(), time.monotonic()
+            if alive and state != "spawned":
+                self._bridge_restart_mono[request_id] = mono
                 request = self._bridge_restart_status(
-                    request, "spawned", bridge_pid=int(proc.pid))
+                    request, "spawned", bridge_pid=int(proc.pid), spawned_at=now)
+            if request.get("state") == "spawned":
+                started = request.get("spawned_at", request.get("updated_at", request.get("started_at")))
+                timeout = BRIDGE_REBUILD_TIMEOUT_SECONDS
+            else:
+                started = request.get("rebuild_started_at", request.get("started_at"))
+                timeout = BRIDGE_REBUILD_QUEUE_TIMEOUT_SECONDS
+            # Reconstruct the current phase clock only on orchestrator restart.
+            if request_id not in self._bridge_restart_mono:
+                elapsed = max(0, now - float(started)) if started is not None else timeout
+                self._bridge_restart_mono[request_id] = mono - elapsed
+            if mono - self._bridge_restart_mono[request_id] >= timeout:
+                self._bridge_restart_status(
+                    request, "failed", error="timed out rebuilding the VPCD bridge and SIM identity")
+                continue
+            if not alive:
+                continue
             identity = read_json(self.data / "modems" / f"{device_id}.json")
             if int(identity.get("bridge_pid") or 0) != int(proc.pid):
                 continue
@@ -4772,7 +4787,7 @@ class Orchestrator:
         # line exists. Tying the bridge to that switch therefore deadlocked every fresh
         # modem, and turning VoWiFi off to run an eSIM operation emptied the reader under
         # it. Bridges follow the hardware instead: every present modem gets one.
-        renumbered = {}
+        renumbered_stopped: set[str] = set()
         for hwid in list(self.bridges):
             proc = self.bridges[hwid]
             exited = proc.poll() is not None
@@ -4795,8 +4810,8 @@ class Orchestrator:
                     except (OSError, subprocess.SubprocessError):
                         continue
                     if current and current != old_mm:
-                        renumbered[hwid] = current
                         self.stop_bridge(hwid)
+                        renumbered_stopped.add(hwid)
                         self._bridge_started.pop(hwid, None)
                         continue
             if hwid not in live_ids or moved or exited:
@@ -4813,6 +4828,12 @@ class Orchestrator:
                 continue
             if not self._bridge_retry_due(modem["id"]):
                 continue
+            if modem["id"] in renumbered_stopped:
+                live = next((m for m in self.usb_modems(hardware) if m["id"] == modem["id"]), None)
+                if (not live or live.get("usb_generation") != modem["usb_generation"]
+                        or live["tty"] != modem["tty"]):
+                    self.log(f"SIM bridge deferred: USB device changed during stop for {modem['id']}")
+                    continue
             bridge = self.repo / "host" / "vpcd_modem_bridge.py"
             metadata = self.data / "modems" / f"{modem['id']}.json"
             command = [sys.executable, str(bridge), "--modem", modem["tty"], "--slots", str(slots),
@@ -4821,7 +4842,7 @@ class Orchestrator:
                        "--usb-generation", str(modem.get("usb_generation") or "")]
             if through_modemmanager:
                 try:
-                    mm_modem = renumbered.get(modem["id"]) or self.modemmanager_modem_for_tty(
+                    mm_modem = self.modemmanager_modem_for_tty(
                         modem["tty"], timeout=MODEMMANAGER_QUERY_TIMEOUT_SECONDS)
                 except (OSError, subprocess.SubprocessError) as exc:
                     # A timed-out observation does not prove MM released this AT port.
@@ -4829,7 +4850,7 @@ class Orchestrator:
                     # serial takeover or spend a watchdog replacement attempt.
                     self.log(f"SIM bridge deferred: modem ownership query {type(exc).__name__}")
                     continue
-                refused = self.mm_refusal_logged(modem)
+                refused = modem["id"] not in renumbered_stopped and self.mm_refusal_logged(modem)
                 if mm_modem:
                     self._unclaimed_since.pop(modem["tty"], None)
                     self._degraded.pop(modem["id"], None)

@@ -14,7 +14,7 @@ import asyncio
 import socket
 
 from . import egress, engine
-from .vowifi_support import unusable_epdg_address
+from .vowifi_support import placeholder_epdg_address, unusable_epdg_address
 
 LABELS = {
     "STOPPED": "Stopped",
@@ -86,10 +86,10 @@ def resolve_epdg(fqdn: str) -> set[str]:
 
 def epdg_answer(fqdn: str) -> str:
     addresses = resolve_epdg(fqdn)
-    if not addresses:
-        return "unresolved"
-    if all(unusable_epdg_address(address) for address in addresses):
+    if addresses and all(placeholder_epdg_address(address) for address in addresses):
         return "placeholder"
+    if all(unusable_epdg_address(address) for address in addresses):
+        return "unresolved"
     return "ok"
 
 

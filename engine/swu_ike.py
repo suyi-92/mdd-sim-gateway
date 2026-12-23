@@ -1133,6 +1133,7 @@ class swu():
     def __init__(self, source_address,epdg_address,apn,modem,default_gateway,mcc,mnc,imsi,netns):
         self.esp_workers = []
         self.tunnel = None
+        self._sa_established = False
         self.source_address = source_address
         self.epdg_address = epdg_address
         self.apn = apn
@@ -5100,13 +5101,15 @@ class swu():
 
     def state_delete(self,initiator,kill = True):
         if initiator:
-            try:
-                self.message_id_request += 1
-                packet = self.create_INFORMATIONAL_delete(IKE)
-                self.send_data(packet)
-                print('sending INFORMATIONAL (delete IKE)')
-            except Exception as exc:
-                swu_log("peer DELETE failed (%s); retiring local tunnel" % type(exc).__name__)
+            if self._sa_established:
+                self._sa_established = False
+                try:
+                    self.message_id_request += 1
+                    packet = self.create_INFORMATIONAL_delete(IKE)
+                    self.send_data(packet)
+                    print('sending INFORMATIONAL (delete IKE)')
+                except Exception as exc:
+                    swu_log("peer DELETE failed (%s); retiring local tunnel" % type(exc).__name__)
             self.close_dataplane()
             if kill:
                 exit(1)
@@ -5143,6 +5146,7 @@ class swu():
                         self.send_data(packet)
                         print('answering INFORMATIONAL (DELETE IKE)')
                         if self.old_ike_message_received == False:
+                            self._sa_established = False
                             # The ePDG, not us, ended this tunnel. That distinction is the whole
                             # story behind the periodic outages (one carrier tears down on a
                             # ~24h timer regardless of how recently the SA was rekeyed), and it
@@ -6321,14 +6325,14 @@ class swu():
         return bool(getattr(self, "pcscfv6_address_list", []) or getattr(self, "pcscf_address_list", []))
 
     def _light_delete(self):
-        """Send an IKE DELETE to free the ePDG SA when abandoning a CP family BEFORE state_connected()
-        (no ipsec pipes / routes exist yet, so state_delete's teardown can't be used). Best-effort: a
-        lingering half-SA would otherwise risk NO_PROPOSAL_CHOSEN on the next IKE_SA_INIT."""
+        """Release an authenticated SA before the TUN and ESP workers exist."""
+        if not self._sa_established:
+            return
+        self._sa_established = False
         try:
             self.message_id_request += 1
             self.send_data(self.create_INFORMATIONAL_delete(IKE))
-            print('sending INFORMATIONAL (delete IKE) — abandoning CP family %s'
-                  % getattr(self, "cp_mode_current", "?"))
+            print('sending INFORMATIONAL (delete IKE) before TUN setup')
         except Exception as e:
             swu_log("light delete failed: %r" % e)
 
@@ -6365,6 +6369,7 @@ class swu():
             while self.iterations>0:
 
                 self.iterations -= 1
+                self._sa_established = False
                 # G2: clear any reject classification from a prior attempt before this one.
                 self.reject_reason_code = None
                 self.reject_reason_policy = None
@@ -6430,6 +6435,7 @@ class swu():
                 result, info = self.state_4()
 
                 if result == OK:
+                    self._sa_established = True
                     # Full attach. On an auto line a CONNECTED tunnel with NO P-CSCF is unusable
                     # (Telus-on-dual): abandon this family and try the next.
                     if getattr(self, "cp_mode_auto", False) and not self._have_pcscf():
@@ -7314,6 +7320,8 @@ def main():
         if stopping and a.tunnel is not None:
             a.state_delete(True, kill=False)
         else:
+            if stopping and getattr(a, "_sa_established", False):
+                a._light_delete()
             a.close_dataplane()
 
 

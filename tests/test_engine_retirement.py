@@ -27,6 +27,12 @@ def compile_methods(names, env):
     exec(compile(module, str(SOURCE), "exec"), env)
 
 
+def run_ike(env):
+    block = next(n for n in ast.walk(METHODS["main"]) if isinstance(n, ast.Try)
+                 and n.finalbody and any("a.start_ike()" in ast.unparse(stmt) for stmt in n.body))
+    exec(compile(ast.Module(body=[block], type_ignores=[]), str(SOURCE), "exec"), env)
+
+
 def worker(pipe):
     pipe.recv()
 
@@ -40,18 +46,38 @@ def stalled_worker(started):
 
 class TunnelShutdownTests(unittest.TestCase):
     def test_pending_stop_prevents_tunnel_creation_after_authentication(self):
-        env = {"select": select}
-        compile_methods(["state_connected"], env)
-        reader, writer = os.pipe()
-        try:
-            tunnel = types.SimpleNamespace(stop_fd=reader, set_routes=Mock())
-            os.write(writer, b"x")
-            with self.assertRaises(SystemExit):
-                env["state_connected"](tunnel)
-            tunnel.set_routes.assert_not_called()
-        finally:
-            os.close(reader)
-            os.close(writer)
+        env = dict(select=select, os=os, _signal=Mock(), stopping=False, IKE=1,
+                   OK=0, REPEAT_STATE=1, REPEAT_STATE_COOKIE=2, TIMEOUT=3,
+                   swu_write_status=Mock(), swu_notify=Mock(), swu_log=Mock())
+        names = ("start_ike", "state_connected", "_light_delete")
+        compile_methods(names, env)
+        tunnel = types.SimpleNamespace(tunnel=None, set_routes=Mock(), close_dataplane=Mock(),
+                                       apply_cp_ts_mode=Mock(), _report_resolved_mode=Mock(),
+                                       create_INFORMATIONAL_delete=Mock(return_value=b"delete"),
+                                       send_data=Mock(), message_id_request=0)
+        for name in names:
+            setattr(tunnel, name, types.MethodType(env[name], tunnel))
+        tunnel.state_1 = tunnel.state_2 = tunnel.state_3 = lambda: (0, "")
+
+        def authenticate():
+            self.assertFalse(tunnel._sa_established)
+            env["stopping"] = True
+            os.write(env["stop_writer"], b"x")
+            return 0, ""
+
+        tunnel.state_4 = authenticate
+        env["a"] = tunnel
+        tunnel.stop_fd, env["stop_writer"] = os.pipe()
+        with self.assertRaises(SystemExit) as stopped:
+            run_ike(env)
+        self.assertEqual(stopped.exception.code, 0)
+        tunnel.set_routes.assert_not_called()
+        tunnel.close_dataplane.assert_called_once_with()
+        self.assertFalse(tunnel._sa_established)
+        tunnel._light_delete()
+        tunnel.create_INFORMATIONAL_delete.assert_called_once_with(env["IKE"])
+        tunnel.send_data.assert_called_once_with(b"delete")
+        env["swu_notify"].assert_called_once_with("tunnel_down")
 
     def test_stop_pipe_interrupts_an_ike_request_waiting_for_a_reply(self):
         env = dict(ESP_PROTOCOL=1, select=select, time=time, socket=socket)
@@ -96,7 +122,8 @@ class TunnelShutdownTests(unittest.TestCase):
                    swu_notify=events.append, swu_write_status=lambda state, **kw: down.append((state, kw)),
                    _signal=Mock(), stopping=False)
         compile_methods(["_rekey_teardown", "close_dataplane", "state_delete"], env)
-        tunnel = types.SimpleNamespace(message_id_request=0, esp_workers=[], tunnel=os.open(os.devnull, os.O_RDONLY),
+        tunnel = types.SimpleNamespace(message_id_request=0, _sa_established=True, esp_workers=[],
+                                       tunnel=os.open(os.devnull, os.O_RDONLY),
                                        delete_routes=Mock(), reject_backoff_seconds=None,
                                        create_INFORMATIONAL_delete=Mock(return_value=b""),
                                        send_data=Mock(side_effect=OSError("simulated unavailable peer")))
@@ -115,14 +142,14 @@ class TunnelShutdownTests(unittest.TestCase):
                 receiver.close()
                 workers.append(process)
                 tunnel.esp_workers.append((process, sender))
-            block = next(n for n in ast.walk(METHODS["main"]) if isinstance(n, ast.Try)
-                         and n.finalbody and any("a.start_ike()" in ast.unparse(stmt) for stmt in n.body))
             with self.assertRaises(SystemExit):
-                exec(compile(ast.Module(body=[block], type_ignores=[]), str(SOURCE), "exec"), env)
+                run_ike(env)
             self.assertEqual(events, ["tunnel_down"])
             self.assertEqual(down, [("CONNECTING", {}),
                                     ("DOWN", {"reason_code": "rekey_timeout", "reason_policy": "transient"})])
             self.assertEqual(tunnel.esp_workers, [])
+            self.assertFalse(tunnel._sa_established)
+            tunnel.send_data.assert_called_once()
             tunnel.delete_routes.assert_called_once()
             self.assertTrue(all(p not in multiprocessing.active_children() for p in workers))
         finally:
@@ -207,8 +234,11 @@ class RetirementTests(unittest.TestCase):
 
     def test_success_requires_prepare_and_explicit_stop(self):
         c = self.container()
-        engine_retirement.retire(c)
-        self.factory.assert_called_once_with(timeout=engine_retirement.DOCKER_TIMEOUT)
+        with patch.dict(os.environ, DOCKER_HOST="tcp://daemon.invalid:2376", DOCKER_TLS_VERIFY="1"):
+            engine_retirement.retire(c)
+        self.factory.assert_called_once_with(
+            environment={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+            timeout=engine_retirement.DOCKER_TIMEOUT)
         self.factory.return_value.containers.get.assert_called_once_with("original-id")
         c.client.api.exec_create.assert_called_once_with(
             c.id, ["python3", "/usr/local/bin/supervise.py", "prepare"], tty=True)
@@ -269,6 +299,27 @@ class RetirementTests(unittest.TestCase):
                     table, table, {1: init, 2: ast._replace(started="5")}]), \
                     self.assertRaisesRegex(RuntimeError, "generation changed"):
                 legacy_engine_drain.drain()
+
+    def test_legacy_reconnect_backoff_rejects_unverified_launchers_before_unload_and_at_exit(self):
+        process = legacy_engine_drain.Process
+        table = {1: process(0, [b"python3", b"-u", b"/usr/local/bin/asterisk_supervisor.py"], "S", "1"),
+                 2: process(1, [b"asterisk", b"-f"], "S", "2"),
+                 7: process(0, [b"python3", b"-c", b"/entrypoint.sh swu_ike.py"], "S", "7")}
+        for args in ([b"/bin/bash", b"-x", b"/entrypoint.sh"],
+                     [b"sh", b"-c", b"exec python3 /usr/local/bin/swu_ike.py"]):
+            unknown = {**table, 3: process(1, args, "S", "3")}
+            for late in (False, True):
+                with self.subTest(args=args, late=late), patch.object(os, "getpid", return_value=7), \
+                        patch.object(os, "getsid", return_value=2), \
+                        patch.object(os, "listdir", return_value=["lo"]), \
+                        patch.object(legacy_engine_drain, "processes",
+                                     side_effect=[table, table, table, unknown] if late else [unknown] * 3), \
+                        patch.object(legacy_engine_drain, "xfrm_clear", return_value=True), \
+                        patch.object(legacy_engine_drain, "run", return_value=b"0 modules loaded") as run:
+                    with self.assertRaisesRegex(RuntimeError, "unverified legacy SWu launcher"):
+                        legacy_engine_drain.drain()
+                    if not late:
+                        run.assert_not_called()
 
     def test_failed_or_restarted_engine_is_preserved(self):
         for failure in ("pending", "unknown", "restarted", "shared"):

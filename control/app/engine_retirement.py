@@ -88,9 +88,13 @@ def docker_shutdown_errors():
                               "inspect the line before retrying.") from exc
 
 
+def _docker_client(timeout=DOCKER_TIMEOUT):
+    return docker.from_env(environment={"DOCKER_HOST": "unix:///var/run/docker.sock"}, timeout=timeout)
+
+
 def retire(container, *, remove=True):
     """Use an independent Docker session so slow shutdown never changes polling timeouts."""
-    with docker_shutdown_errors(), closing(docker.from_env(timeout=DOCKER_TIMEOUT)) as client:
+    with docker_shutdown_errors(), closing(_docker_client()) as client:
         _retire(client.containers.get(container.id), remove=remove)
 
 
@@ -149,7 +153,7 @@ def retire_managed(client, name, data_dir, expected_id=None, *, remove=True):
 
 if __name__ == "__main__":
     import sys
-    client = docker.from_env()
+    client = _docker_client()
     try:
         if sys.argv[1] in ("--all", "--stop-all"):
             remove = sys.argv[1] == "--all"

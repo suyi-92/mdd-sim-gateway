@@ -777,6 +777,7 @@ def support_bundle(status_documents: dict, log_lines: int = 500) -> bytes:
 
     # Metadata-only, explicitly enabled VoWiFi recordings. Never include their private
     # request/salt, runtime marker, raw packet captures or Asterisk full/messages files.
+    trace_sessions = {}
     for path in sorted(base.glob("*/logs/vowifi-trace/*.jsonl*")):
         if path.name not in {name + suffix for name in ("sip", "snapshots", "packets", "marks")
                              for suffix in (".jsonl", ".jsonl.1")} or path.is_symlink():
@@ -784,8 +785,14 @@ def support_bundle(status_documents: dict, log_lines: int = 500) -> bytes:
         try:
             if path.stat().st_size > 2 * 1024 * 1024:
                 continue
+            if path.parent not in trace_sessions:
+                session = vowifi_trace.read_json(path.parent / "request.json").get("session")
+                trace_sessions[path.parent] = (
+                    session if isinstance(session, str) and vowifi_trace.SESSION.fullmatch(session) else None)
+            current_session = trace_sessions[path.parent]
             source = path.read_text(errors="replace").splitlines()
-            eligible = [safe for line in source if (safe := vowifi_trace.export_line(line))]
+            eligible = [safe for line in source
+                        if (safe := vowifi_trace.export_line(line, expected_session=current_session))]
             selected = eligible[-log_lines:]
             if selected:
                 iid = path.parents[2].name

@@ -554,6 +554,10 @@ def _next_instance_id() -> str:
     return str(candidate)
 
 
+def _first_non_empty(*values) -> str:
+    return next((str(value) for value in values if value is not None and value != ""), "")
+
+
 def _ensure_card_draft(info: dict) -> dict | None:
     """Persist a safe, stopped line draft as soon as a new SIM identity is readable.
 
@@ -567,7 +571,7 @@ def _ensure_card_draft(info: dict) -> dict | None:
     if existing:
         return existing
     identity = _modem_identity_for_reader(info.get("name")) or {}
-    mcc, mnc = str(info.get("mcc") or ""), str(info.get("mnc") or "")
+    mcc, mnc = str(info.get("mcc") or ""), _first_non_empty(info.get("mnc"))
     inst = cfg.upsert_instance({
         "name": cfg.default_instance_name(mcc, mnc, iccid),
         "provisioning_state": "draft",
@@ -1219,6 +1223,10 @@ async def _on_card_insert_locked(
     if hub.cards.get(name) is not info:
         return
     if info.get("matched"):
+        iid = str(info["matched"])
+        if iid in hub.hotplug_epochs and (not previous.get("present")
+                                          or previous.get("matched") != info["matched"]):
+            hub.hotplug_epochs[iid] += 1
         info.pop("provisioning_error", None)
         info["identity_attempts"] = 0
     hub.cards[name] = info
@@ -1524,7 +1532,7 @@ def _draft_missing(inst: dict, card_info: dict, cards: list[dict]) -> list[str]:
     """
     imsi = str(card_info.get("imsi") or inst.get("imsi") or "").strip()
     mcc = str(card_info.get("mcc") or inst.get("mcc") or (imsi[:3] if len(imsi) >= 3 else ""))
-    mnc = str(card_info.get("mnc") or inst.get("mnc") or "")
+    mnc = _first_non_empty(card_info.get("mnc"), inst.get("mnc"))
     smsc = str(card_info.get("smsc") or inst.get("smsc") or "").strip()
     imei, hardware_id, device_type = _hardware_imei_for_card(card_info, cards)
     missing = []
@@ -1639,7 +1647,7 @@ def _auto_promote_card_draft(inst: dict, card_info: dict, cards: list[dict]) -> 
         return {**inst, "auto_provision_missing": missing}
     imsi = str(card_info.get("imsi") or inst.get("imsi") or "").strip()
     mcc = str(card_info.get("mcc") or inst.get("mcc") or (imsi[:3] if len(imsi) >= 3 else ""))
-    mnc = str(card_info.get("mnc") or inst.get("mnc") or "")
+    mnc = _first_non_empty(card_info.get("mnc"), inst.get("mnc"))
     smsc = str(card_info.get("smsc") or inst.get("smsc") or "").strip()
     imei, hardware_id, _device_type = _hardware_imei_for_card(card_info, cards)
 
@@ -1711,7 +1719,7 @@ def _draft_provisioning_missing(inst: dict, card_info: dict,
     imsi = str(card_info.get("imsi") or inst.get("imsi") or "")
     mcc = str(card_info.get("mcc") or inst.get("mcc")
               or (imsi[:3] if len(imsi) >= 3 else ""))
-    mnc = str(card_info.get("mnc") or inst.get("mnc") or "")
+    mnc = _first_non_empty(card_info.get("mnc"), inst.get("mnc"))
     missing = []
     if not imsi:
         missing.append("imsi")
@@ -1735,46 +1743,58 @@ def _provisioning_warnings(inst: dict, card_info: dict,
     return warnings
 
 
+def _mark_shutdown_pending(iid: str) -> None:
+    hub.health_for(iid).update(frozen_code="shutdown_pending", next_retry_at=None,
+                               frozen_reason="Engine shutdown is incomplete.", auto_retrying=False)
+    hub.status_cache.pop(iid, None)
+
+
 async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
-    """Card pulled from a reader, or (reader_unplugged) the whole reader disconnected.
-    Stops the SIP engine container serving that card. The entry must be the reader's
-    LAST-KNOWN state (name/matched/iccid) — the caller must not blank it first.
-    Returns True when a running line was stopped."""
+    """Return whether a line stop was completed or queued for this removal."""
     name, idx = entry.get("name", ""), entry.get("index")
     matched, iccid = entry.get("matched"), entry.get("iccid")
-    if matched:
-        hub.manual_stops.discard(str(matched))
-        hub.hotplug_pending.pop(str(matched), None)
-        hub.hotplug_epochs[str(matched)] = hub.hotplug_epochs.get(str(matched), 0) + 1
-    if iccid:
-        await asyncio.to_thread(cfg.unsuppress_card, iccid)
-    if not reader_unplugged:
+    if reader_unplugged:
+        hub.cards.pop(name, None)
+    else:
         hub.cards[name] = {"index": idx, "name": name, "present": False, "iccid": None,
                            "matched": None, "imsi": None, "pin_enabled": None,
                            "pin_tries": None}
     log.info("%s reader=%s (%s) (identity=%s matched=%s)",
              "reader unplugged" if reader_unplugged else "card removed",
              idx, name, "available" if iccid else "unknown", matched)
-    target = None
-    if matched:
-        target = cfg.get_instance(matched)
+    target = cfg.get_instance(matched) if matched else None
     if target is None and iccid:
         target = _match_instance_by_iccid(iccid)
     if target is None:
-        # Unknown/unmatched identity: map by the reader NAME the running engine reports
-        # using (pin_status.json). This is the only safe fallback — guessing "the single
-        # running instance" could stop a healthy line on ANOTHER reader.
+        # An unidentified card may only stop the engine bound to this exact reader.
         target = await asyncio.to_thread(_find_running_by_reader, name)
-    # Card removal is an explicit terminal condition for the current run. Cancel a frozen
-    # cooldown even when its container was already removed: otherwise that in-memory recovery
-    # timer can recreate an engine minutes after the SIM disappeared.
-    if target:
-        hub.reset_health(str(target["id"]), "no_card")
-    if target and await asyncio.to_thread(engine.is_running, str(target["id"])):
-        # Stop the SIP server + docker container on card/reader removal.
-        await asyncio.to_thread(engine.stop, str(target["id"]))
-        await hub.drop_ami(str(target["id"]))
-        await hub.broadcast({"type": "engine", "instance": target["id"],
+    if target or matched:
+        iid = str(target["id"] if target else matched)
+        hub.manual_stops.discard(iid)
+        hub.hotplug_pending.pop(iid, None)
+        removal_epoch = hub.hotplug_epochs[iid] = hub.hotplug_epochs.get(iid, 0) + 1
+        hub.reset_health(iid, "no_card")
+    if iccid:
+        await asyncio.to_thread(cfg.unsuppress_card, iccid)
+    if not target:
+        return False
+
+    lock = hub.instance_locks.setdefault(iid, asyncio.Lock())
+
+    async def stop_if_current(*, queued=False):
+        if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
+            return False
+        running = await asyncio.to_thread(engine.is_running, iid)
+        if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
+            return False
+        if running:
+            await asyncio.to_thread(engine.stop, iid)
+        elif not queued:
+            return False
+        await hub.drop_ami(iid)
+        if hub.hotplug_epochs.get(iid, 0) != removal_epoch:
+            return True
+        await hub.broadcast({"type": "engine", "instance": iid,
                              "event": "reader_lost" if reader_unplugged else "card_removed",
                              "args": [name]})
         stopped_status = {"state": "NO_CARD",
@@ -1782,13 +1802,32 @@ async def _on_card_remove(entry: dict, reader_unplugged: bool = False) -> bool:
                                    else "No SIM card (removed)",
                           "reason_code": "no_card", "reason": "SIM card is not available.",
                           "detail": {}}
-        stopped_status = _with_status_activity(str(target["id"]), stopped_status)
-        hub.status_cache[str(target["id"])] = stopped_status
-        hub.status_sampled_at[str(target["id"])] = time.monotonic()
-        await hub.broadcast({"type": "status", "instance": str(target["id"]),
-                             **stopped_status})
+        stopped_status = _with_status_activity(iid, stopped_status)
+        hub.status_cache[iid] = stopped_status
+        hub.status_sampled_at[iid] = time.monotonic()
+        await hub.broadcast({"type": "status", "instance": iid, **stopped_status})
         return True
-    return False
+
+    async def finish_after_start():
+        try:
+            # Bound the lock wait, never cancel an in-flight Docker retirement.
+            await asyncio.wait_for(lock.acquire(), timeout=2 * engine_retirement.DOCKER_TIMEOUT)
+            try:
+                await stop_if_current(queued=True)
+            finally:
+                lock.release()
+        except (asyncio.TimeoutError, engine_retirement.RetirementError):
+            if hub.hotplug_epochs.get(iid, 0) == removal_epoch:
+                _mark_shutdown_pending(iid)
+
+    if not lock.locked():
+        try:
+            async with lock:
+                return await stop_if_current()
+        except engine_retirement.RetirementError:
+            pass
+    _line_operation_task(finish_after_start())
+    return True
 
 
 def _rescan_waiting_for_vpcd_presence(
@@ -3261,13 +3300,16 @@ async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
         return failover.HOLD
     health = hub.health_for(iid)
     evidence = await asyncio.to_thread(egress.probe_current_exit, inst, cfg.get_settings())
+    settings = cfg.get_settings()
+    if not proxy_health.enabled(settings):
+        return failover.HOLD
     current_inst = cfg.get_instance(str(iid))
     if (evidence is None or hub.health.get(str(iid)) is not health or not current_inst
             or not _line_auto_start_allowed(current_inst)[0]
             or _peer_line_registered(str(iid), country)):
         return failover.HOLD
     context = evidence["context"]
-    if egress.exit_probe_context(current_inst, cfg.get_settings()) != context:
+    if egress.exit_probe_context(current_inst, settings) != context:
         return failover.HOLD
     if evidence["reachable"]:
         _remember_exit_probe_passed(context)
@@ -3429,6 +3471,7 @@ def _queue_changed_country_exits(previous: dict, current: dict) -> None:
 
 async def _apply_changed_country_exit(iid: str, ticket: dict) -> None:
     """Rebuild through the ordinary identity/PIN/route gates, retaining a newer queued edit."""
+    epoch = hub.hotplug_epochs.get(iid, 0)
     if iid in hub.egress_rebuilding or iid in hub._learning or hub.health_for(iid).get("auto_retrying"):
         ticket.update(running=False, retry_at=time.monotonic() + 2)
         return
@@ -3453,23 +3496,37 @@ async def _apply_changed_country_exit(iid: str, ticket: dict) -> None:
             if channels or (channels is None and await asyncio.to_thread(engine.tunnel_installed, iid)):
                 ticket["retry_at"] = time.monotonic() + 5
                 return
+        if hub.egress_updates.get(iid) is not ticket:
+            return
         await _start_instance(iid, health_reason="maintenance_rebuild",
-                              engine_reason="country-exit-updated")
+                              engine_reason="country-exit-updated", automatic_epoch=epoch)
         hub.runtime.invalidate(iid)
         if hub.egress_updates.get(iid) is ticket:
             hub.egress_updates.pop(iid, None)
         _record_lifecycle(iid, "recovery_succeeded", "maintenance_rebuild", card_present=True)
     except Exception as exc:
         code = _recovery_failure_code(exc)
-        ticket["retry_at"] = time.monotonic() + 30
-        blocked = (code in {"pin_required", "pin_invalid", "pin_wrong", "pin_blocked",
-                     "card_mismatch", "no_card", "card_unreadable", "line_limit"}
-                and hub.egress_updates.get(iid) is ticket)
+        if hub.egress_updates.get(iid) is not ticket:
+            return
+        if code == "recovery_cancelled":
+            hub.egress_updates.pop(iid, None)
+            return
+        blocked = code in {"pin_required", "pin_invalid", "pin_wrong", "pin_blocked",
+                           "card_mismatch", "no_card", "card_unreadable", "line_limit",
+                           "shutdown_pending", egress.EPDG_PLACEHOLDER}
         if blocked:
             hub.egress_updates.pop(iid, None)
             health = hub.health_for(iid)
-            health.update(frozen_code=code, next_retry_at=None,
-                          frozen_reason="SIM or line configuration requires attention before starting.")
+            reason = "SIM or line configuration requires attention before starting."
+            if code == "shutdown_pending":
+                reason = "Engine shutdown is incomplete."
+            elif code == egress.EPDG_PLACEHOLDER:
+                reason = status_mod.REASONS[code]
+            if code == health.get("frozen_code") and health.get("frozen_reason"):
+                reason = health["frozen_reason"]
+            health.update(frozen_code=code, next_retry_at=None, frozen_reason=reason)
+        else:
+            ticket["retry_at"] = time.monotonic() + 30
         _record_lifecycle(iid, "recovery_cancelled" if blocked else "recovery_failed", code,
                           delay_seconds=0 if blocked else 30)
         log.warning("saved country exit update could not start line %s (%s)", iid, code)
@@ -3481,6 +3538,10 @@ async def _apply_changed_country_exit(iid: str, ticket: dict) -> None:
 async def _poll_instance_status(inst: dict) -> None:
     """Sample one line in the background; slow carrier state never blocks HTTP pages."""
     iid = str(inst["id"])
+
+    def shutdown_pending():
+        return hub.health_for(iid).get("frozen_code") == "shutdown_pending"
+
     try:
         # One inspect supplies both running state and bridge IP to the whole sample. Previously
         # ami_for(), compute() and the grace-path each queried Docker independently.
@@ -3489,14 +3550,14 @@ async def _poll_instance_status(inst: dict) -> None:
         # A disabled line is authoritative user intent. Automatic recovery must never
         # resurrect a stale container left behind by an earlier retry or process restart;
         # doing so can retain the SIM/PCSC channel and disrupt another active line.
-        if not inst.get("enabled", True):
+        if not inst.get("enabled", True) and not shutdown_pending():
             # The poll list is a snapshot. A reader-enable request may have persisted ON after
             # this iteration began; re-read before enforcing OFF so an old snapshot cannot stop
             # the container that the request is about to start.
             current = await asyncio.to_thread(cfg.get_instance, iid)
             if current and current.get("enabled", True):
                 inst = current
-            else:
+            elif not shutdown_pending():
                 hub.egress_updates.pop(iid, None)
                 if runtime["running"]:
                     await asyncio.to_thread(engine.stop, iid)
@@ -3511,9 +3572,11 @@ async def _poll_instance_status(inst: dict) -> None:
                 await _record_line_state(iid, stopped)
                 await hub.broadcast({"type": "status", "instance": iid, **stopped})
                 return
-        ami = await hub.ami_for(iid, runtime)
+        ami = None if shutdown_pending() else await hub.ami_for(iid, runtime)
         update = hub.egress_updates.get(iid)
-        if update:
+        if shutdown_pending():
+            st = {"state": "STOPPED", "detail": {}}
+        elif update:
             if not update["running"] and time.monotonic() >= update["retry_at"]:
                 update["running"] = True
                 asyncio.create_task(_apply_changed_country_exit(iid, update))
@@ -3523,7 +3586,7 @@ async def _poll_instance_status(inst: dict) -> None:
                   "detail": {"registration": "unknown"}, "retry": {"count": 0, "max": 0}}
         else:
             st = await status_mod.compute(inst, ami, runtime)
-        if (not update and st.get("reason_code") == "wrong_card"
+        if (not shutdown_pending() and not update and st.get("reason_code") == "wrong_card"
                 and iid not in hub.hotplug_starts
                 and time.monotonic() >= hub.reader_binding_retry_at.get(iid, 0)):
             asyncio.create_task(_auto_start_hotplugged_line(iid))
@@ -3541,6 +3604,15 @@ async def _poll_instance_status(inst: dict) -> None:
                 and runtime["running"]):
             st = previous
             held_previous = True
+        recovering_ims = not (shutdown_pending() or update) and await ims_recovery.hold(iid, inst, st, runtime, ami)
+        if shutdown_pending():
+            st = apply_health(iid, inst, st, runtime.get("container_id"))
+            held_previous = False
+        elif recovering_ims:
+            hub.health_for(iid)["fail_start"] = None
+            st["retry"] = {"count": 0, "max": 0}
+        elif not update:
+            st = apply_health(iid, inst, st, runtime.get("container_id"))
         identity_unresolved = (st["state"] == "OK"
                                and _needs_ims_msisdn_learning(inst))
         identity_settling = (identity_unresolved
@@ -3556,13 +3628,6 @@ async def _poll_instance_status(inst: dict) -> None:
             asyncio.create_task(_verify_ims_msisdn(iid, inst))
         if st["state"] == "OK":
             asyncio.create_task(_maybe_run_keepalive(iid, inst))
-        recovering_ims = False if update else await ims_recovery.hold(iid, inst, st, runtime, ami)
-        if recovering_ims:
-            hub.health_for(iid)["fail_start"] = None
-            st["retry"] = {"count": 0, "max": 0}
-        if not update and not recovering_ims:
-            st = apply_health(iid, inst, st, runtime.get("container_id"))
-        if st.get("state") == "OK":
             _remember_exit_carried_ims(inst)
         st = _with_status_activity(iid, _with_proxy_health(inst, st))
         if identity_settling:
@@ -3594,7 +3659,8 @@ def _cached_line_status(inst: dict) -> dict:
     # A disabled line is stopped by definition, so the last sample taken while it ran says
     # nothing about it now. Serving that cache is what left a device reading "no SIM card"
     # after VoWiFi was switched off, until the next poll happened to overwrite it.
-    if cached and (inst.get("enabled", True) or cached.get("state") == "STOPPED"):
+    if cached and (inst.get("enabled", True) or cached.get("state") == "STOPPED"
+                   or cached.get("reason_code") == "shutdown_pending"):
         return _with_status_activity(iid, _with_proxy_health(inst, cached))
     if not inst.get("enabled", True):
         return _with_status_activity(iid, {
@@ -3727,6 +3793,8 @@ def _recovery_failure_code(exc: Exception) -> str:
             return code
     if isinstance(exc, engine_retirement.RetirementError):
         return "shutdown_pending"
+    if isinstance(exc, egress.EpdgPlaceholderError):
+        return egress.EPDG_PLACEHOLDER
     if isinstance(exc, egress.EgressError):
         return "egress_unavailable"
     return "engine_start_failed"
@@ -3802,14 +3870,15 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int, expected_heal
         hub.status_cache[str(iid)] = recovering
         hub.status_sampled_at[str(iid)] = time.monotonic()
         await hub.broadcast({"type": "status", "instance": str(iid), **recovering})
-        if hub.health.get(str(iid)) is not h:
-            return
-        await asyncio.to_thread(
-            _start_engine_checked, inst, cfg.get_settings(),
-            os.environ.get("MDD_DEV_MOUNTS", "") == "1",
-            # Records why the health policy gave up on the previous container, so the captured
-            # snapshot explains itself without cross-referencing the journal.
-            f"auto-recover:{h.get('frozen_code') or 'unhealthy'}", recovery_health=h)
+        async with hub.instance_locks.setdefault(str(iid), asyncio.Lock()):
+            if hub.health.get(str(iid)) is not h:
+                return
+            await asyncio.to_thread(
+                _start_engine_checked, inst, cfg.get_settings(),
+                os.environ.get("MDD_DEV_MOUNTS", "") == "1",
+                # Records why the health policy gave up on the previous container, so the captured
+                # snapshot explains itself without cross-referencing the journal.
+                f"auto-recover:{h.get('frozen_code') or 'unhealthy'}", recovery_health=h)
         if hub.health.get(str(iid)) is not h:
             return
         recovered_reason = h.get("frozen_code") or "unhealthy"
@@ -5118,14 +5187,23 @@ async def _esim_prepare_profile_switch(hardware_id: str) -> dict[str, dict]:
                 if _esim_instance_uses_modem(inst, hardware_id)]
     for inst in affected:
         iid = str(inst["id"])
-        running = await asyncio.to_thread(engine.is_running, iid)
-        previous[iid] = {"enabled": bool(inst.get("enabled", True)), "running": running}
-        if inst.get("enabled", True):
-            await asyncio.to_thread(cfg.upsert_instance, {"id": iid, "enabled": False})
-        hub.reset_health(iid, "esim_profile_switch")
-        if running:
-            await asyncio.to_thread(engine.stop, iid)
-            await hub.drop_ami(iid)
+        state = previous[iid] = {"enabled": bool(inst.get("enabled", True)), "running": False,
+                                 "stopped": False, "uncertain": False}
+        try:
+            state["running"] = await asyncio.to_thread(engine.is_running, iid)
+            if state["enabled"]:
+                await asyncio.to_thread(cfg.upsert_instance, {"id": iid, "enabled": False})
+            hub.reset_health(iid, "esim_profile_switch")
+            if state["running"]:
+                await asyncio.to_thread(engine.stop, iid)
+                state["stopped"] = True
+                await hub.drop_ami(iid)
+        except Exception as exc:
+            state["uncertain"] = True
+            if isinstance(exc, engine_retirement.RetirementError):
+                _mark_shutdown_pending(iid)
+            await _esim_restore_profile_switch(previous)
+            raise
     if previous:
         egress.publish()
     return previous
@@ -5159,7 +5237,7 @@ async def _esim_prepare_reader_profile_switch(name: str) -> dict[str, dict]:
 
 async def _esim_restore_profile_switch(previous: dict[str, dict]):
     """Restore both saved intent and the exact running snapshot after an LPA failure."""
-    changed = False
+    restart = []
     for iid, state in previous.items():
         inst = cfg.get_instance(iid)
         if not inst:
@@ -5168,16 +5246,17 @@ async def _esim_restore_profile_switch(previous: dict[str, dict]):
         if bool(inst.get("enabled", True)) != enabled:
             inst = await asyncio.to_thread(
                 cfg.upsert_instance, {"id": iid, "enabled": enabled})
-            changed = True
-        if state.get("running") and enabled:
-            try:
-                await asyncio.to_thread(
-                    _start_engine_checked, inst, cfg.get_settings(),
-                    os.environ.get("MDD_DEV_MOUNTS", "") == "1")
-            except Exception as exc:  # noqa
-                log.warning("could not restore line %s after failed eSIM switch: %s", iid, exc)
-    if changed:
+        if enabled and state["running"] and state["stopped"] and not state["uncertain"]:
+            restart.append(inst)
+    if previous:
         egress.publish()
+    for inst in restart:
+        try:
+            await asyncio.to_thread(
+                _start_engine_checked, inst, cfg.get_settings(),
+                os.environ.get("MDD_DEV_MOUNTS", "") == "1")
+        except Exception as exc:  # noqa
+            log.warning("could not restore line %s after failed eSIM switch: %s", inst["id"], exc)
 
 
 def _esim_write_bridge_restart_request(
@@ -8994,8 +9073,8 @@ async def api_instance_country(iid: str, body: dict):
             "applied": bool(safe.get("applied"))}
 
 
-async def _complete_line_operation(operation):
-    """Finish the accepted lifecycle operation when the HTTP caller disconnects."""
+def _line_operation_task(operation):
+    """Keep accepted work alive even when its original waiter disconnects."""
     task = asyncio.create_task(operation)
     _background_tasks.add(task)
 
@@ -9005,7 +9084,11 @@ async def _complete_line_operation(operation):
             job.exception()  # Also consume errors when the original waiter disconnected.
 
     task.add_done_callback(finished)
-    return await asyncio.shield(task)
+    return task
+
+
+async def _complete_line_operation(operation):
+    return await asyncio.shield(_line_operation_task(operation))
 
 
 def _delete_line_storage(iid, delete_history, cards):
@@ -9107,6 +9190,14 @@ async def _start_instance_locked(
     if not inst:
         raise HTTPException(404, "no such instance")
 
+    start_epoch = hub.hotplug_epochs.get(iid, 0)
+
+    def card_snapshot():
+        iccid = inst.get("iccid")
+        return [(c.get("name"), c.get("generation"), c.get("iccid"))
+                for c in hub.cards_list() if c.get("present")
+                and (c.get("iccid") == iccid if iccid else str(c.get("matched")) == iid)]
+
     def automatic_current():
         latest = cfg.get_instance(iid)
         return (latest and hub.hotplug_epochs.get(iid, 0) == automatic_epoch
@@ -9125,9 +9216,7 @@ async def _start_instance_locked(
         channels = await ami.active_channel_count() if ami else None
         if channels or (channels is None and await asyncio.to_thread(engine.tunnel_installed, iid)):
             raise HTTPException(409, {"code": "recovery_cancelled"})
-    identity_snapshot = [(c.get("name"), c.get("generation"), c.get("iccid"))
-                         for c in hub.cards_list() if c.get("present")
-                         and c.get("iccid") == inst.get("iccid")]
+    identity_snapshot = card_snapshot()
 
     # eSIM-profile-switch guard: never start a line whose reader now holds a different
     # identity — EAP-AKA with mismatched IMSI/keys is guaranteed to be rejected by the
@@ -9154,10 +9243,7 @@ async def _start_instance_locked(
         inst = cfg.upsert_instance({"id": str(iid), "pin": supplied})
 
     if automatic_epoch is not None:
-        current_snapshot = [(c.get("name"), c.get("generation"), c.get("iccid"))
-                            for c in hub.cards_list() if c.get("present")
-                            and c.get("iccid") == inst.get("iccid")]
-        if not automatic_current() or identity_snapshot != current_snapshot:
+        if not automatic_current() or identity_snapshot != card_snapshot():
             raise HTTPException(409, {"code": "recovery_cancelled"})
         inst = cfg.get_instance(iid)
 
@@ -9190,13 +9276,19 @@ async def _start_instance_locked(
     hub._msisdn_tries.pop(str(iid), None)
     hub.reset_health(iid, health_reason)
     await hub.drop_ami(iid)      # engine.start recreates the container (maybe new IP) -> stale client
-    if automatic_epoch is not None and not automatic_current():
-        raise HTTPException(409, {"code": "recovery_cancelled"})
     if wrong_card_container_id:
         runtime = await hub.runtime.get(iid, force=True)
         if (not runtime.get("running") or runtime.get("container_id") != wrong_card_container_id
                 or repair_binding != await asyncio.to_thread(_native_wrong_card_binding, inst)):
             raise HTTPException(409, {"code": "recovery_cancelled"})
+    current_snapshot = card_snapshot()
+    if automatic_epoch is not None:
+        if not automatic_current() or identity_snapshot != current_snapshot:
+            raise HTTPException(409, {"code": "recovery_cancelled"})
+    elif (start_epoch != hub.hotplug_epochs.get(iid, 0)
+          or (inst.get("iccid") and not current_snapshot)
+          or (identity_snapshot and identity_snapshot != current_snapshot)):
+        _raise_preflight_block(iid, {"code": "no_card"})
     cid = await asyncio.to_thread(
         _start_engine_checked, inst, settings, dev_mounts=dev, reason=engine_reason)
     asyncio.create_task(push_status(str(iid)))
@@ -9272,6 +9364,7 @@ async def _stop_instance(iid: str, cancel_reason: str, clear_pin=False) -> dict:
 def _cancel_automatic_start(iid, cancel_reason):
     if cancel_reason in {"user_requested", "line_deleted"}:
         hub.manual_stops.add(iid)
+        hub.egress_updates.pop(iid, None)
     hub.hotplug_epochs[iid] = hub.hotplug_epochs.get(iid, 0) + 1
     hub.hotplug_pending.pop(iid, None)
 

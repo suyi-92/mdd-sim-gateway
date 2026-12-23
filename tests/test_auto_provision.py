@@ -51,6 +51,20 @@ class AutoProvisionTests(unittest.TestCase):
             ],
         }
 
+    def test_zero_mnc_is_present_and_takes_precedence_over_saved_draft(self):
+        with patch.object(main, "_hardware_imei_for_card", return_value=("", "usb", "reader")), \
+                patch.object(main.cfg, "upsert_instance", side_effect=lambda line, **kw: line), \
+                patch.object(main.egress, "publish"):
+            for live, saved in ((0, "33"), (None, 0), ("", 0)):
+                draft = {**self.draft, "mnc": saved}
+                card = {**self.card, "mnc": live}
+                self.assertNotIn("MCC/MNC", main._draft_missing(draft, card, [card]))
+                self.assertNotIn("mcc_mnc", main._draft_provisioning_missing(draft, card, "", "reader"))
+                line = main._auto_promote_card_draft(draft, card, [card])
+                self.assertEqual(line["mnc"], "0")
+                self.assertIn(".mnc000.", main.egress.epdg_for(line))
+                self.assertEqual(line["provisioning_state"], "ready")
+
     @patch.object(main.egress, "publish")
     @patch.object(main.cfg, "upsert_instance")
     @patch.object(main, "_hardware_imei_for_card")

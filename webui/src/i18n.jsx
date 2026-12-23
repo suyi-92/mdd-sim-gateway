@@ -13,6 +13,7 @@ const zh = {
   'IMS registration is active.': 'IMS 已注册。',
   'Proxy status awaiting check': '代理状态待检测',
   'DNS/STUN check got no answer, but the line is registered. Some proxies block STUN; this is not a fault.': 'DNS/STUN 检测没有回应，但线路已注册。部分代理会屏蔽 STUN，这不代表故障。',
+  'Proxy relay check failed, but the line is currently registered. Check the local proxy listener.': '代理中继检测失败，但线路当前已注册。请检查本机代理监听端口。',
   'Background proxy UDP check (DNS/STUN)': '后台代理 UDP 检测（DNS/STUN）',
   'On: each line’s exit is checked periodically with public DNS/STUN. A failed check is only a hint and never overrides a registered line.': '开启：定期用公共 DNS/STUN 检测每条线路的出口。检测失败只作提示，不会覆盖已注册线路的状态。',
   'Automatic DNS/STUN checks are off. You can still test a proxy or country exit manually.': '已关闭自动 DNS/STUN 检测。仍可手动测试代理或国家出口。',

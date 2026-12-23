@@ -127,7 +127,7 @@ class UnansweredRekeyTests(unittest.TestCase):
         methods = _load_methods({"_liveness_tick", "_rekey_teardown", "state_delete", "close_dataplane"},
                                 stability_event=event, IKE=1, os=os)
         now = time.monotonic()
-        tunnel = FakeTunnel(_last_rx=now - 90, _stability_sample_at=now,
+        tunnel = FakeTunnel(_last_rx=now - 90, _stability_sample_at=now, _sa_established=True,
                             _liveness_outstanding=3, liveness_retries=3, esp_workers=[],
                             tunnel=os.open(os.devnull, os.O_RDONLY), delete_routes=Mock(),
                             create_INFORMATIONAL_delete=Mock(return_value=b"delete"))
@@ -136,7 +136,7 @@ class UnansweredRekeyTests(unittest.TestCase):
         try:
             with self.assertRaises(SystemExit):
                 tunnel._liveness_tick()
-            tunnel.close_dataplane()
+            tunnel.state_delete(True, kill=False)
             self.assertEqual(tunnel.sent, [b"delete"])
             tunnel.delete_routes.assert_called_once()
             self.assertIsNone(tunnel.tunnel)
