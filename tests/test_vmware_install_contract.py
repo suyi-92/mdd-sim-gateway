@@ -251,6 +251,11 @@ printf '%s\\n' fingerprint-ok
             shutil.copy2(ROOT / "tools/engine-fingerprint.sh", repo / "tools")
             (repo / "engine/Dockerfile").write_text("FROM scratch\n", encoding="ascii")
             (repo / "engine/entrypoint.sh").write_text("#!/bin/sh\n", encoding="ascii")
+            runtime_inputs = [repo / "engine" / name for name in (
+                "supervise.py", "asterisk_supervisor.py", "stability_log.py",
+                "vowifi_trace.py", "carrier_profiles.json")]
+            for path in runtime_inputs:
+                path.write_text("{}\n", encoding="ascii")
             patch = repo / "engine/patches/managed.py"
             template = repo / "engine/templates/managed.py"
             patch.write_text("PATCH_VALUE = 1\n", encoding="ascii")
@@ -292,6 +297,11 @@ printf '%s\\n' fingerprint-ok
             self.assertTrue(list((repo / "engine/templates").glob("__pycache__/*.pyc")))
             self.assertEqual(fingerprint("base"), base_before)
             self.assertEqual(fingerprint("runtime"), runtime_before)
+
+            for path in runtime_inputs:
+                path.write_text("{}\n\n", encoding="ascii")
+                self.assertNotEqual(fingerprint("runtime"), runtime_before, path.name)
+                path.write_text("{}\n", encoding="ascii")
 
             patch.write_text("PATCH_VALUE = 2\n", encoding="ascii")
             self.assertNotEqual(fingerprint("base"), base_before)
@@ -480,13 +490,13 @@ printf '%s\\n' '{"LPAC_APDU":["pcsc","stdio"],"LPAC_HTTP":["curl","stdio"]}'
                            verify.index('if any(value.get(key) != item'))
         self.assertIn('! -L "$root/venv/bin/lpac"', verify)
         code = verify.split("<<'PY' || return 1\n", 1)[1].split("\nPY", 1)[0]
-        modules = {"count": 30, "sha256": "modules-digest"}
+        modules = {"count": 128, "sha256": "modules-digest"}
         manifest = {
             "source_commit": "revision", "version": "version", "image": "image",
             "architecture": "amd64", "runtime_fp": "runtime", "base_fp": "base",
             "source_repository": "https://github.com/suyi-92/mdd-sim-gateway",
             "image_id": "image-digest", "image_size": 1000, "webui_hash": "web-digest",
-            "asterisk_modules": 30, "asterisk_modules_sha256": "modules-digest",
+            "asterisk_modules": 128, "asterisk_modules_sha256": "modules-digest",
             "asterisk": "Asterisk fixture", "lpac_sha256": "binary-digest",
             "lpac_source_fp": "patch-digest",
         }
@@ -592,6 +602,44 @@ https_health_ready
 
 
 class MddctlContractTests(unittest.TestCase):
+    def test_runtime_stop_uses_the_verified_helper_and_preserves_pending_engines(self):
+        stop = shell_function(MDDCTL, "stop_runtime") + "\n}\n"
+        self.assertNotIn("docker stop", stop)
+        self.assertNotIn("docker rm -f", MDDCTL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            python = root / ".venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            helper = root / "control/app/engine_retirement.py"
+            helper.parent.mkdir(parents=True)
+            helper.write_text("import sys, pathlib\npathlib.Path(sys.argv[2], 'result').write_text(sys.argv[1])\n")
+            script = stop + """
+INSTALL_DIR=$1
+DATA_DIR=$1
+CONTROL_UNIT=control.service
+ORCHESTRATOR_UNIT=orchestrator.service
+BOOTSTRAP_VERIFY_INSTALLER=""
+command=$2
+systemctl() { return 0; }
+service_is_active() { return 1; }
+die() { echo "$*" >&2; exit 1; }
+managed_containers() { if [[ ! -e "$DATA_DIR/result" ]]; then echo engine; fi; }
+running_managed_containers() { managed_containers; }
+stop_runtime
+"""
+            for command in ("stop", "backup", "restart", "update", "restore", "uninstall"):
+                args = ["bash", "-euc", script, "manager", tmp, command]
+                subprocess.run(args, check=True)
+                result = root / "result"
+                self.assertEqual(result.read_text(), "--stop-all" if command in
+                                 ("stop", "backup", "restart") else "--all")
+                result.unlink()
+            helper.write_text("raise SystemExit(1)\n")
+            failure = subprocess.run(args, capture_output=True, text=True)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("shutdown_pending", failure.stderr)
+
     def test_public_management_commands_are_present(self):
         for value in ("status)", "doctor)", "start)", "stop)", "restart)", "logs)",
                       "update)", "backup)", "restore)", "driver)", "uninstall)"):
@@ -681,7 +729,7 @@ class MddctlContractTests(unittest.TestCase):
 class VersionContractTests(unittest.TestCase):
     def test_vmware_version_suffix(self):
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "1.14.0-vmware.7")
+        self.assertEqual(version, "1.14.7-vmware.1")
         for path in (ROOT / "webui/package.json", ROOT / "webui/package-lock.json"):
             self.assertIn(f'"version": "{version}"', path.read_text(encoding="utf-8"))
 

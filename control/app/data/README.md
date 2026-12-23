@@ -19,3 +19,10 @@ Tests verify them against this vendored table's unconditional network records. T
 change SIM/MVNO resolution, infer a carrier from a stale reported name, or normalize MNC length.
 The 46000/46001 assignments are also listed in the
 [ITU E.212 bulletin](https://www.itu.int/dms_pub/itu-t/opb/sp/T-SP-E.212B-2023-PDF-E.pdf).
+
+## Verified carrier profiles
+
+Native Control reads `engine/carrier_profiles.json` from the checkout. The Engine
+image packages that same file under `/opt/mdd-sim-gateway/`. Use canonical
+`MCC3-MNC3` keys such as `454-003` for 3 Hong Kong. Add only verified carrier
+defaults. Explicit line settings take precedence over the table.

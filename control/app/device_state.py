@@ -74,6 +74,7 @@ def native_vowifi_capability(desired: bool, running: bool, line_status: dict | N
         return {"desired": True, **presented}
     raw = str((line_status or {}).get("state") or (line_status or {}).get("label") or "").lower()
     if raw in {"ok", "working", "registered"}:
+        # A failed public DNS/STUN probe does not downgrade a registered line (issue #275).
         return {"desired": True, "actual": "on", "reason": ""}
     if raw in {"no_card", "pin_problem"}:
         return {"desired": True, "actual": "degraded",

@@ -17,7 +17,7 @@ import docker
 import yaml
 
 from . import config as cfg
-from . import store
+from . import store, vowifi_trace
 
 
 _SECRET_KEYS = re.compile(
@@ -99,7 +99,11 @@ def redact_log(text: str) -> str:
     """
     lines = []
     redact_following = 0
+    decoded = False
     for line in text.splitlines():
+        if decoded and re.search(r"\[swu_ike\] received EAP: code=\d+", line):
+            redact_following = 0
+        decoded = False
         if redact_following:
             lines.append("<redacted cryptographic material>")
             redact_following -= 1
@@ -107,6 +111,7 @@ def redact_log(text: str) -> str:
             lines.append("<redacted cryptographic material>")
             # Wireshark IKE/ESP tables emit two unlabelled key rows after the heading.
             redact_following = 2
+            decoded = "received decoded message" in line.lower()
         elif _KEY_MATERIAL.search(line):
             lines.append("<redacted cryptographic material>")
         else:
@@ -769,6 +774,25 @@ def support_bundle(status_documents: dict, log_lines: int = 500) -> bytes:
             coverage.update({"first_ts": first_ts, "last_ts": last_ts})
         candidates.append({"name": name, "text": text, "priority": priority,
                            "coverage": coverage})
+
+    # Metadata-only, explicitly enabled VoWiFi recordings. Never include their private
+    # request/salt, runtime marker, raw packet captures or Asterisk full/messages files.
+    for path in sorted(base.glob("*/logs/vowifi-trace/*.jsonl*")):
+        if path.name not in {name + suffix for name in ("sip", "snapshots", "packets", "marks")
+                             for suffix in (".jsonl", ".jsonl.1")} or path.is_symlink():
+            continue
+        try:
+            if path.stat().st_size > 2 * 1024 * 1024:
+                continue
+            source = path.read_text(errors="replace").splitlines()
+            eligible = [safe for line in source if (safe := vowifi_trace.export_line(line))]
+            selected = eligible[-log_lines:]
+            if selected:
+                iid = path.parents[2].name
+                add_candidate(path, f"logs/{iid}-vowifi-trace-{path.name}", source, eligible,
+                              selected, "\n".join(selected), 60)
+        except OSError:
+            continue
 
     # Events are filtered rather than generically exported: subscriber calls and message
     # bodies never enter the candidate set at all.

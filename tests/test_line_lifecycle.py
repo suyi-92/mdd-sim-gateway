@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -107,7 +108,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.cfg, "get_instance", return_value=inst), \
                 patch.object(main.hub, "cards_list", return_value=[card]), \
                 patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance") as delete_config, \
                 patch.object(main.engine, "delete_instance_data") as delete_data, \
@@ -130,7 +131,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         inst = {"id": "1", "iccid": ""}
         with patch.object(main.cfg, "get_instance", return_value=inst), \
                 patch.object(main.hub, "cards_list", return_value=[]), \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance"), \
                 patch.object(main.engine, "delete_instance_data"), \
@@ -145,10 +146,89 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         clear_calls.assert_not_called()
         self.assertFalse(result["history_deleted"])
 
+    async def test_disconnected_delete_keeps_its_lock_through_storage_cleanup(self):
+        iid = "cancelled-request"
+        entered = threading.Event()
+        release = threading.Event()
+
+        def stop(_iid):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release shutdown")
+
+        with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                patch.object(main.cfg, "get_instance", return_value={"id": iid}), \
+                patch.object(main.cfg, "list_instances", return_value=[]), \
+                patch.object(main.hub, "cards_list", return_value=[]), \
+                patch.object(main.engine, "_stop_locked", side_effect=stop), \
+                patch.object(main.engine, "delete_instance_data") as files, \
+                patch.object(main.cfg, "delete_instance") as config, \
+                patch.object(main.store, "clear_line_states"), patch.object(main.store, "clear_allowance_data"), \
+                patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop, \
+                patch.object(main, "_refresh_card_matches"), patch.object(main.hub, "broadcast", new=AsyncMock()):
+            request = asyncio.create_task(main.api_instance_delete(iid, False, iid))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                operations = list(main._background_tasks)
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+                with self.assertRaises(main.engine_retirement.RetirementError):
+                    with main.engine_retirement.line_lock(data, iid):
+                        self.fail("a cancelled waiter released the worker's lock")
+                config.assert_not_called()
+                files.assert_not_called()
+            finally:
+                release.set()
+            await asyncio.gather(*operations)
+            files.assert_called_once_with(iid)
+            config.assert_called_once_with(iid)
+            drop.assert_awaited_once_with(iid)
+
+    async def test_failed_manual_stop_and_pin_clear_hold_recovery_even_after_an_ok_sample(self):
+        for clear_pin in (False, True):
+            iid = "retain-pin"
+            with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                    patch.object(main.cfg, "get_instance", return_value={"id": iid}), \
+                    patch.object(engine, "_stop_locked", side_effect=main.engine_retirement.RetirementError("busy")), \
+                    patch.object(main.cfg, "clear_pin") as clear, \
+                    patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop:
+                with self.assertRaises(main.engine_retirement.RetirementError) as error:
+                    if clear_pin:
+                        await main.api_clear_pin(iid)
+                    else:
+                        await main.api_instance_stop(iid)
+                self.assertEqual((await main.engine_shutdown_pending(None, error.exception)).status_code, 409)
+                for state in ("OK", "REGISTERING"):
+                    sample = main.apply_health(iid, {"id": iid, "retry": {"max": 1, "interval": 5}},
+                                               {"state": state, "detail": {}})
+                    self.assertEqual(sample["reason_code"], "shutdown_pending")
+                    self.assertIsNone(sample["automatic_retry_in"])
+                clear.assert_not_called()
+                drop.assert_not_awaited()
+            main.hub.reset_health(iid, None)
+
     async def test_delete_requires_exact_line_id_confirmation(self):
         with self.assertRaises(main.HTTPException) as raised:
             await main.api_instance_delete("line-2", confirm_id="line-1")
         self.assertEqual(raised.exception.status_code, 400)
+
+    async def test_incomplete_shutdown_preserves_config_files_history_and_sim(self):
+        inst = {"id": "retained", "iccid": "test-card"}
+        card = {"present": True, "matched": "retained", "iccid": "test-card"}
+        with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                patch.object(main.cfg, "get_instance", return_value=inst), \
+                patch.object(main.cfg, "list_instances", return_value=[inst]), \
+                patch.object(main.hub, "cards_list", return_value=[card]), \
+                patch.object(engine, "_stop_locked", side_effect=main.engine_retirement.RetirementError("pending")), \
+                patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
+                patch.object(main.cfg, "delete_instance") as config_delete, \
+                patch.object(engine, "delete_instance_data") as data_delete, \
+                patch.object(main.store, "clear_messages") as history:
+            with self.assertRaises(main.engine_retirement.RetirementError):
+                await main.api_instance_delete("retained", confirm_id="retained")
+            for operation in (suppress, config_delete, data_delete, history):
+                operation.assert_not_called()
 
     async def test_delete_duplicate_line_starts_surviving_owner(self):
         inst = {"id": "old", "iccid": "same-card"}
@@ -158,7 +238,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.cfg, "list_instances", return_value=[inst, replacement]), \
                 patch.object(main.hub, "cards_list", return_value=[card]), \
                 patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance"), \
                 patch.object(main.engine, "delete_instance_data"), \
@@ -487,9 +567,6 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         main.hub._msisdn_tries.pop(iid, None)
         main.hub.reset_health(iid)
 
-    async def test_ims_rejection_uses_retry_budget_before_cooldown_rebuild(self):
-        main.hub.health.pop("3", None)
-
     async def test_unanswered_ims_with_no_call_uses_generation_safe_fast_recovery(self):
         iid = "fast-unanswered"
         main.hub.reset_health(iid)
@@ -520,6 +597,30 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(main.hub.reg_unanswered_recovery_at[iid], started)
         main.hub.reset_health(iid)
         main.hub.reg_unanswered_recovery_at.pop(iid, None)
+
+    async def test_health_sample_without_container_id_cannot_retire_a_line(self):
+        iid = "unidentified"
+        with patch.object(main.engine, "capture_and_stop") as retire:
+            await main._retire_unhealthy(iid, {"id": iid}, main.hub.health_for(iid), "timeout", None)
+        retire.assert_not_called()
+        main.hub.health.pop(iid, None)
+
+    async def test_progressing_tunnel_gets_one_bounded_window_on_its_own_generation(self):
+        iid = "same-tunnel"
+        inst = {"id": iid, "enabled": True, "retry": {"max": 3, "interval": 40}}
+        down = {"state": "TUNNEL_DOWN", "reason_code": "tunnel_child_rekey_timeout", "reason": "timeout",
+                "detail": {"ike_state": "DOWN", "ike_terminal_reason": "rekey_timeout"}}
+        reconnect = dict(down, detail={"ike_state": "CONNECTING"})
+        with patch.object(main, "_judge_exit_failure", return_value=main.failover.HOLD), \
+                patch.object(main.engine, "capture_and_stop"), patch.object(main.hub, "drop_ami", new=AsyncMock()):
+            for generation, late, frozen in (("same", 121, False), ("same", 166, True), ("other", 121, True)):
+                main.hub.reset_health(iid)
+                main.apply_health(iid, inst, down, "same")
+                main.hub.health_for(iid)["fail_start"] -= late
+                result = main.apply_health(iid, inst, reconnect, generation)
+                self.assertEqual(bool(result.get("frozen")), frozen)
+                await __import__("asyncio").sleep(0)
+        main.hub.reset_health(iid)
 
     async def test_unanswered_ims_with_active_or_unknown_calls_keeps_slow_path(self):
         inst = {"id": "guarded", "enabled": True,
@@ -557,6 +658,10 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         capture.assert_not_called()
         main.hub.reset_health(iid)
         main.hub.reg_unanswered_recovery_at.pop(iid, None)
+
+    async def test_ims_rejection_uses_retry_budget_before_cooldown_rebuild(self):
+        main._record_lifecycle.reset_mock()
+        main.hub.health.pop("3", None)
         main.hub.status_cache.pop("3", None)
         rejected = {"state": "REGISTERING", "label": "Registering to IMS",
                     "reason_code": "reg_rejected", "reason": "Carrier rejected IMS.",
@@ -577,9 +682,9 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop_ami:
             inst = {"id": "3", "enabled": True,
                     "retry": {"max": 3, "interval": 30}}
-            first = main.apply_health("3", inst, rejected)
+            first = main.apply_health("3", inst, rejected, "original")
             main.hub.health["3"]["fail_start"] = started - 91
-            exhausted = main.apply_health("3", inst, rejected)
+            exhausted = main.apply_health("3", inst, rejected, "original")
             for _ in range(20):
                 await __import__("asyncio").sleep(0.01)
                 if capture_and_stop.called:
@@ -595,7 +700,7 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         capture_and_stop.assert_called_once()
         self.assertEqual(capture_and_stop.call_args.args[0], "3")
         self.assertIn("reg_rejected", capture_and_stop.call_args.args[2])
-        self.assertIsNone(capture_and_stop.call_args.args[3])
+        self.assertEqual(capture_and_stop.call_args.args[3], "original")
         main._record_lifecycle.assert_called_once()
         lifecycle_call = main._record_lifecycle.call_args
         self.assertEqual(
@@ -995,6 +1100,52 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(device["capabilities"]["flight"]["actual"], "off")
         self.assertEqual(device["capabilities"]["vowifi"]["actual"], "off")
         self.assertFalse(device["capabilities"]["vowifi"]["available"])
+
+    async def test_unattached_cellular_reports_degraded_without_disrupting_registered_vowifi(self):
+        desired = {"devices": {"modem-a": {
+            "cellular_enabled": True, "vowifi_enabled": True, "flight_mode": False}}}
+        line = {"id": "2", "name": "1psim US", "iccid": "8901000000000000001",
+                "mcc": "310", "mnc": "240", "enabled": True}
+
+        async def unified_for(cellular):
+            observed = {"shared": {"modemmanager_active": True}, "devices": {"modem-a": {
+                "present": True, "transitioning": False,
+                "actual": {"cellular_radio_enabled": True, "vowifi_bridge_active": True},
+                "cellular": {"available": True, "sim_iccid": "8901000000000000001",
+                             "radio_enabled": True, "sim_present": True, **cellular}}}}
+            with patch.object(main, "_device_sources", return_value=(desired, observed, {})), \
+                    patch.object(main, "_device_identities", return_value={}), \
+                    patch.object(main.hub, "cards_list", return_value=[]), \
+                    patch.object(main.cfg, "list_instances", return_value=[line]), \
+                    patch.object(main.device_state, "native_reader_devices", return_value={}), \
+                    patch.object(main.device_state, "hardware", return_value={}), \
+                    patch.object(main.cfg, "get_settings", return_value={
+                        "proxy": {"exits": {}}, "rekey": {"minutes": 30}}), \
+                    patch.object(main, "_cached_line_status", return_value={"state": "OK"}), \
+                    patch.object(main.egress, "status", return_value={"exits": {}}), \
+                    patch.object(main.egress, "line_country", return_value="us"), \
+                    patch.object(main.egress, "country_for_mcc", return_value="US"):
+                return (await main._unified_devices())[0]["capabilities"]
+
+        # Searching or denied without a bearer: cellular is degraded, registered VoWiFi stays on.
+        for state, reg in (("searching", "searching"), ("enabled", "denied")):
+            caps = await unified_for({"state": state, "registration": reg, "data_active": False})
+            self.assertEqual(caps["cellular"]["actual"], "degraded")
+            self.assertEqual(caps["cellular"]["reason"],
+                             f"Waiting for cellular registration ({reg})")
+            self.assertEqual(caps["vowifi"]["actual"], "on")
+
+        # Registered without an active data bearer: cellular is degraded with bearer reason.
+        caps = await unified_for({"state": "registered", "registration": "roaming",
+                                  "data_active": False})
+        self.assertEqual(caps["cellular"]["actual"], "degraded")
+        self.assertEqual(caps["cellular"]["reason"], "Cellular data bearer is not connected")
+        self.assertEqual(caps["vowifi"]["actual"], "on")
+
+        # Genuine connecting operation: cellular reports starting.
+        caps = await unified_for({"state": "connecting", "registration": "home",
+                                  "data_active": False})
+        self.assertEqual(caps["cellular"]["actual"], "starting")
 
 
 if __name__ == "__main__":

@@ -68,6 +68,11 @@ class BackendStringCoverageTests(unittest.TestCase):
         self.assertTrue(translated("VoWiFi is enabled but no configured line is running",
                                    zh_block()))
 
+    def test_the_degraded_cellular_reasons_are_translated(self):
+        block = zh_block()
+        self.assertTrue(translated("Cellular data bearer is not connected", block))
+        self.assertTrue(translated("Waiting for cellular registration ({registration})", block))
+
     def test_every_modem_voice_reason_is_translated(self):
         from control.app import modem_voice
         block = zh_block()
@@ -80,6 +85,11 @@ class BackendStringCoverageTests(unittest.TestCase):
         missing = [code for code, text in status_mod.LABELS.items()
                    if not translated(text, block)]
         self.assertEqual(missing, [], f"untranslated status labels: {missing}")
+
+    def test_proxy_health_warning_and_label_are_translated(self):
+        from control.app import proxy_health
+        for text in (proxy_health.LABEL, proxy_health.REASON):
+            self.assertTrue(translated(text, zh_block()), text)
 
     def test_the_timeline_can_label_every_reason_the_backend_records(self):
         # An unmapped code renders as the raw code, because reasonLabel falls back to it.

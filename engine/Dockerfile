@@ -49,7 +49,7 @@ RUN mkdir -p /usr/local/lib && gcc -shared -fPIC -O2 -Wall -Wextra -Werror \
 # guest distribution's libpcsclite.so.1 over this copy: pcsc-lite's private socket protocol can
 # reject a newer client talking to an older host daemon even though the public ABI is stable.
 RUN cd /tmp && \
-    wget -qO pcsc.tar.gz "https://github.com/LudovicRousseau/PCSC/archive/refs/tags/${PCSC_VERSION}.tar.gz" && \
+    wget -qO pcsc.tar.gz "https://codeload.github.com/LudovicRousseau/PCSC/tar.gz/refs/tags/${PCSC_VERSION}" && \
     echo "${PCSC_SHA256}  pcsc.tar.gz" | sha256sum -c - && \
     tar xf pcsc.tar.gz && cd "PCSC-${PCSC_VERSION}" && \
     meson setup builddir --prefix=/usr -Dpolkit=false && \
@@ -255,9 +255,12 @@ COPY outer_transport.py /usr/local/bin/outer_transport.py
 COPY log_capture.py  /usr/local/bin/log_capture.py
 COPY stability_log.py /usr/local/bin/stability_log.py
 COPY asterisk_supervisor.py /usr/local/bin/asterisk_supervisor.py
+COPY vowifi_trace.py /usr/local/bin/vowifi_trace.py
 COPY render.py       /usr/local/bin/render.py
 COPY notify.py       /usr/local/bin/notify.py
+COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json
 COPY templates/      /opt/mdd-sim-gateway/templates/
+COPY supervise.py /usr/local/bin/supervise.py
 COPY entrypoint.sh   /entrypoint.sh
 RUN chmod +x /usr/local/bin/*.py /entrypoint.sh
 
@@ -274,4 +277,4 @@ LABEL io.mdd-sim-gateway.managed="true" \
       org.opencontainers.image.version="${MDD_VERSION}" \
       org.opencontainers.image.source="https://github.com/suyi-92/mdd-sim-gateway" \
       org.opencontainers.image.title="MDD Sim Gateway VoWiFi engine"
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["python3", "/usr/local/bin/supervise.py"]

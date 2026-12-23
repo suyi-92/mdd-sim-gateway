@@ -21,6 +21,8 @@ from copy import deepcopy
 
 import yaml
 
+from . import carrier_profiles
+
 DATA_DIR = os.environ.get("MDD_DATA", os.path.join(os.getcwd(), "data"))
 CONFIG_PATH = os.path.join(DATA_DIR, "config.yaml")
 _lock = threading.RLock()
@@ -43,6 +45,7 @@ MAX_SIM_LINE_LIMIT = 32
 # release does not itself look like an operational edit and rebuild a running line.
 RUNTIME_ONLY_INSTANCE_FIELDS = frozenset({
     "status", "has_pin", "proxy_country_effective", "sip_carrier_defaults",
+    "epdg_carrier_default", "idr_mode_carrier_default",
 })
 
 # SIP User-Agent a line presents to the IMS core. The product identifies itself honestly by
@@ -51,6 +54,21 @@ RUNTIME_ONLY_INSTANCE_FIELDS = frozenset({
 # header inside what a P-CSCF will accept.
 DEFAULT_USER_AGENT = "MDD-Sim-Gateway"
 MAX_USER_AGENT_LEN = 64
+
+DEFAULT_VOWIFI_MTU = 1280
+MIN_VOWIFI_MTU, MAX_VOWIFI_MTU = 1280, 1500
+
+
+def vowifi_mtu(settings: dict) -> int:
+    """Saved settings win; older deployments may still set SWU_TUN_MTU on Control."""
+    if "vowifi_mtu" in settings:
+        value = settings["vowifi_mtu"]
+    else:
+        raw = os.environ.get("SWU_TUN_MTU", "").strip()
+        value = int(raw) if re.fullmatch(r"[0-9]{1,4}", raw) else DEFAULT_VOWIFI_MTU
+    if type(value) is int and MIN_VOWIFI_MTU <= value <= MAX_VOWIFI_MTU:
+        return value
+    return DEFAULT_VOWIFI_MTU
 
 
 class LineLimitError(ValueError):
@@ -112,6 +130,12 @@ DEFAULTS = {
         # Minutes an enabled line may stay off the network before the line_offline notification
         # is sent. Short outages are the retry policy's job; this is for the ones it is losing.
         "line_offline_notify_minutes": 10,
+        # Advisory DNS/STUN round trip through each line's proxy exit (proxy_health.py). Some
+        # proxies block STUN or port 53 yet carry IKE on UDP 500/4500 perfectly well, so the
+        # operator can turn it off (issue #275). Kept outside "proxy" on purpose: that block's
+        # fingerprint identifies the running exit, and flipping a diagnostic must not look
+        # like an exit change. Live IMS registration always outranks this probe either way.
+        "proxy_udp_check": True,
         # Proactive IKEv2 SA rekey. IKEv2 does NOT negotiate SA lifetime on the wire (RFC 7296
         # dropped it), so rekey timing is local policy (3GPP TS 24.302 clause 7.2.2C: use a
         # configured value, else an implementation value). We rekey the CHILD (ESP) SA every
@@ -415,6 +439,7 @@ def load() -> dict:
         hardware["modem_profiles"] = profiles
         out["settings"]["hardware"] = hardware
         out["settings"]["max_sim_lines"] = sim_line_limit(out["settings"])
+        out["settings"]["vowifi_mtu"] = vowifi_mtu(data.get("settings", {}))
         if "tls" in data.get("settings", {}):
             out["settings"]["tls"] = {**DEFAULTS["settings"]["tls"], **data["settings"]["tls"]}
         out["settings"]["retry"] = {**DEFAULTS["settings"]["retry"],
@@ -940,12 +965,27 @@ def _upsert_instance_locked(inst: dict, unique_name: bool = False, *,
         inst["cellular_operator_id"] = ""
         inst["cellular_operator_name"] = ""
         inst["cellular_operator_technology"] = ""
+    if "epdg_address" in inst:
+        inst["epdg"] = inst.pop("epdg_address")
     merged = {**existing, **inst}
     if clear_modem_readers:
         # Internal, identity-proven migration to a native reader. Remove keys atomically;
         # an ordinary partial save must still preserve the three modem channel bindings.
         for field in ("pin_reader", "swu_reader", "ami_reader"):
             merged.pop(field, None)
+    if "epdg" in merged or "epdg_address" in merged:
+        epdg_val = epdg_address(merged)
+        merged.pop("epdg_address", None)
+        if epdg_val:
+            merged["epdg"] = epdg_val
+        else:
+            merged.pop("epdg", None)
+    if "idr_mode" in merged:
+        idr_val = normalize_idr_mode_override(merged.get("idr_mode"))
+        if idr_val:
+            merged["idr_mode"] = idr_val
+        else:
+            merged.pop("idr_mode", None)
     # Self-heal documents polluted by an older release. The restart diff also ignores these
     # keys, so this cleanup remains metadata-only when the operator merely renames a line.
     for key in RUNTIME_ONLY_INSTANCE_FIELDS:
@@ -1125,6 +1165,23 @@ def _clamp_rekey(v, default: int = 30) -> int:
     return max(1, min(1440, m))
 
 
+_EPDG_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def normalize_epdg(epdg: str) -> str:
+    """Optional per-line ePDG hostname or IPv4 override. Blank means automatic derivation
+    (carrier override table, then standard 3GPP epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org)."""
+    host = str(epdg or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253 or ".." in host:
+        return ""
+    return host if _EPDG_HOST.fullmatch(host) else ""
+
+
+def epdg_address(inst: dict) -> str:
+    """Return only the explicit line override, leaving profile defaults dynamic."""
+    return normalize_epdg(inst.get("epdg", inst.get("epdg_address")))
+
+
 def normalize_apn(apn: str) -> str:
     """The APN (access point name) to attach to for VoWiFi. Blank falls back to the standard
     IMS APN 'ims'. Lowercased and trimmed; a carrier that needs a different APN (e.g. a data
@@ -1133,18 +1190,19 @@ def normalize_apn(apn: str) -> str:
     return a or "ims"
 
 
-def normalize_idr_mode(mode: str) -> str:
-    """How the ePDG identity (IDr) is encoded in IKE_AUTH (3GPP TS 24.302 clause 7.2.2.1):
-      'apn' (default) — the bare APN string (e.g. 'ims'). Most carriers' ePDGs expect this, and
-                        it is the empirically-proven, widely-accepted form.
-      'fqdn'          — the operator APN-FQDN a real UE builds:
-                        <apn>.apn.epc.mnc<MNC3>.mcc<MCC3>.pub.3gppnetwork.org
-                        A minority of stricter ePDGs require this form; note it is rejected by some
-                        networks (they fail EAP with AUTHENTICATION_FAILED on it).
-    Defaults to 'apn' as the safe, widely-accepted form; falls back to 'apn' for any unrecognised
-    value. Set 'fqdn' per-line only for a carrier that needs it."""
+def normalize_idr_mode_override(mode: str) -> str:
+    """Return an explicit per-line IDr override (``'apn'`` or ``'fqdn'``), or ``''`` for auto."""
     m = (mode or "").strip().lower()
-    return m if m in ("apn", "fqdn") else "apn"
+    return m if m in ("apn", "fqdn") else ""
+
+
+def normalize_idr_mode(mode: str, mcc: str = "", mnc: str = "") -> str:
+    """Resolve how the ePDG identity (IDr) is encoded in IKE_AUTH (3GPP TS 24.302 clause 7.2.2.1):
+      1. Explicit per-line override ('apn' or 'fqdn')
+      2. Verified carrier profile default (engine/carrier_profiles.json)
+      3. Global fallback 'apn' (the bare APN string, e.g. 'ims').
+    Blank or 'auto' falls through steps 2 -> 3."""
+    return normalize_idr_mode_override(mode) or carrier_profiles.idr_mode_for(mcc, mnc) or "apn"
 
 
 def normalize_cp_mode(mode: str) -> str:
@@ -1161,43 +1219,11 @@ def normalize_cp_mode(mode: str) -> str:
     return m if m in ("auto", "v6", "v4", "dual") else "auto"
 
 
-# Carrier CP-mode preference database, keyed by "mcc-mnc" (MNC as stored on the line — may be 2- or
-# 3-digit; render_instance_json tries both). Value = the family a real UE uses on that network, used
-# as the FIRST rung of the auto discovery ladder (a starting hint, NOT a hard override — the ladder
-# still falls back if it fails post-EAP). Extend as new carriers are characterised.
-CARRIER_CP_PREF = {
-    "302-220": "v6",     # Telus (Canada) — IPv6 IMS PDN; v4/dual returns no P-CSCF
-    "234-15":  "dual",   # Vodafone UK — IPv4 IMS PDN; v6-only rejected with private Notify 16375
-    "234-30":  "v6",     # EE (UK) — IPv6 IMS PDN
-    "234-33":  "v6",     # EE/CTExcel MVNO (UK) — IPv6 IMS PDN
-}
-
-# Carrier-specific SIP presentation required after the secure ePDG tunnel is established.
-# These are protocol defaults, not retained per-SIM data: deleting a line still removes its
-# complete configuration, and a later insertion deterministically rebuilds a valid profile.
-# Explicit values stored under instance.sip always win over these defaults.
-CARRIER_SIP_PROFILES = {
-    "234-10": {  # O2 UK and MVNOs such as giffgaff
-        "pani_country": "GB",
-        "access_type": "wlan1",
-        # Calls need ;user=phone (the TAS answers 487 without it). The endpoint-wide switch
-        # also puts it on SMS, which has worked here, so it stays; the call-only parameter
-        # is what the line form shows.
-        "user_eq_phone": True,
-        "invite_uri_params_enable": True,
-        "invite_uri_params": "user=phone",
-    },
-    # T-Mobile US and MVNOs on its IMS core, such as Ultra Mobile. Its MGCF answers an INVITE
-    # to a US number with 500 "CC_IMS_TRY_NEXT_MGCF_FAIL" unless the request URI carries
-    # ;user=phone; the number itself may keep its + (tested on a live 310-240 line: +1 and 1
-    # forms both fail without it and both connect with it; an international +86 call connects
-    # either way). Only the INVITE gets it, so SMS is sent exactly as before. No PANI identity:
-    # none has been characterised for this network (#114).
-    "310-240": {
-        "invite_uri_params_enable": True,
-        "invite_uri_params": "user=phone",
-    },
-}
+# Carrier protocol defaults are stored in a single declarative file:
+# engine/carrier_profiles.json (keyed by canonical MCC3-MNC3).
+# These module-level views are kept for backwards compatibility with callers/tests.
+CARRIER_CP_PREF = carrier_profiles.cp_preferences()
+CARRIER_SIP_PROFILES = carrier_profiles.sip_profiles()
 
 # A shared PLMN is not enough to select these: generic EE and its hosted brands need not use
 # identical SIP presentation. Match the private SIM SPN locally, then render only the resulting
@@ -1279,22 +1305,27 @@ def carrier_sip_defaults(mcc: str, mnc: str, identity: str = "",
                     if any(key in rule["plmns"] for key in keys)
                     and spn in {value.casefold() for value in rule["spns"]}), None)
     if profile is None:
-        profile = next((CARRIER_SIP_PROFILES[key] for key in keys
-                        if key in CARRIER_SIP_PROFILES), None)
+        profile = carrier_profiles.profile_for(mcc, mnc)
     if not profile:
         return {}
     defaults = {key: bool(profile[key]) for key in CARRIER_SIP_FLAGS if key in profile}
     defaults.update({key: str(profile[key]) for key in CARRIER_SIP_TEXT if key in profile})
-    # A PANI identity is derived only for a carrier whose country and access type have been
-    # characterised; inventing one for the rest would present a location nobody asked for.
-    if "pani_country" in profile:
-        seed = str(identity or keys[0]).strip()
+    # A PANI identity is derived only for a carrier whose country has been characterised;
+    # inventing one for the rest would present a location nobody asked for.
+    if profile.get("pani_country"):
+        canon = carrier_profiles.canonical_key(mcc, mnc)
+        seed = str(identity or canon).strip()
         node = bytearray(hashlib.sha256(("mdd-pani:" + seed).encode("utf-8")).digest()[:6])
         node[0] = (node[0] | 0x02) & 0xFE  # locally administered, never multicast
         node_id = "".join("%02x" % value for value in node)
         defaults["pani"] = (r'IEEE-802.11\; i-wlan-node-id="%s"\;country=%s'
                             % (node_id, profile["pani_country"]))
-        defaults["access_type"] = profile["access_type"]
+    if profile.get("access_type"):
+        defaults["access_type"] = str(profile["access_type"])
+    if profile.get("user_agent"):
+        ua = sanitize_user_agent(str(profile["user_agent"]))
+        if ua:
+            defaults["user_agent"] = ua
     return defaults
 
 
@@ -1310,22 +1341,17 @@ def merge_carrier_sip_defaults(mcc: str, mnc: str, identity: str,
     return {**defaults, **explicit}
 
 # Default auto discovery ladder for carriers not in CARRIER_CP_PREF. v6 first (most VoLTE/VoWiFi IMS
-# cores are IPv6 and connect on attempt 1); dual catches v4/dual-only carriers (e.g. Vodafone); v4
-# last. The DB-preferred family (if any) is moved to the front and deduped by render_instance_json.
+# cores are IPv6 and connect on attempt 1); dual catches v4/dual-only carriers (e.g. Vodafone, 3HK);
+# v4 last. The DB-preferred family (if any) is moved to the front and deduped by render_instance_json.
 CP_MODE_LADDER_DEFAULT = ["v6", "dual", "v4"]
 
 
 def cp_mode_order_for(mcc: str, mnc: str) -> str:
     """Compute the comma-separated auto discovery ladder for a line: carrier-DB preference (matched
-    on mcc-mnc, trying both the stored MNC and its 3-digit zfill) first, then the default ladder,
-    deduped. Consumed by the engine as SWU_CP_MODE_ORDER."""
+    on canonical MCC3-MNC3) first, then the default ladder, deduped. Consumed by the engine as
+    SWU_CP_MODE_ORDER."""
     order = []
-    pref = None
-    for key in ("%s-%s" % (mcc, mnc), "%s-%s" % (str(mcc).zfill(3), str(mnc).zfill(3)),
-                "%s-%s" % (mcc, str(mnc).lstrip("0") or mnc)):
-        if key in CARRIER_CP_PREF:
-            pref = CARRIER_CP_PREF[key]
-            break
+    pref = carrier_profiles.cp_preference(mcc, mnc)
     if pref:
         order.append(pref)
     for m in CP_MODE_LADDER_DEFAULT:
@@ -1410,10 +1436,12 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         "msisdn": inst.get("msisdn", ""),
         "smsc": inst.get("smsc", ""),
         "pcscf": inst.get("pcscf", ""),
-        # Usually blank so the Engine derives the carrier ePDG hostname.  In an
-        # isolated country-egress run Control resolves that hostname first and
-        # writes the one-run IPv4 peer here because the Engine has no public DNS.
-        "epdg": inst.get("epdg", ""),
+        # Usually blank so the Engine derives the standard 3GPP ePDG hostname.
+        # Carries an explicit per-line override, a verified carrier-profile ePDG
+        # override (engine/carrier_profiles.json), or — in an isolated
+        # country-egress run — the one-run IPv4 peer resolved by Control.
+        "epdg": epdg_address(inst) or carrier_profiles.epdg_override(inst["mcc"], inst["mnc"]),
+        "vowifi_mtu": vowifi_mtu(settings),
         "ami_user": inst.get("ami_user", "vowifi"),
         "ami_secret": ami_secret,
         "manager_url": _engine_manager_url(settings),
@@ -1492,11 +1520,10 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         "accept_epdg_esp_rekey": bool(inst.get("accept_epdg_esp_rekey",
                                                (settings.get("rekey", {}) or {}).get("accept_epdg", False))),
         # APN + ePDG-identity (IDr) encoding for the SWu tunnel. apn defaults to the standard IMS
-        # APN 'ims'; idr_mode defaults to 'apn' (the bare-APN form most carriers' ePDGs expect and
-        # the proven-safe default) and may be set to 'fqdn' for the stricter ePDGs that require the
-        # operator APN-FQDN. See swu_ike.py (SWU_APN / SWU_IDR_MODE).
+        # APN 'ims'; idr_mode resolves explicit override -> carrier profile -> global 'apn'.
+        # See swu_ike.py (SWU_APN / SWU_IDR_MODE).
         "apn": normalize_apn(inst.get("apn", "")),
-        "idr_mode": normalize_idr_mode(inst.get("idr_mode", "")),
+        "idr_mode": normalize_idr_mode(inst.get("idr_mode", ""), inst["mcc"], inst["mnc"]),
         # SWu CFG request address family (must match the carrier's IMS PDN). Defaults to 'auto'
         # (discovery ladder + carrier DB); 'v6' Telus/EE, 'v4' Vodafone UK, 'dual' both. When auto,
         # cp_mode_order gives the engine the discovery ladder (carrier-DB preference first).

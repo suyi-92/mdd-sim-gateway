@@ -763,6 +763,13 @@ verify_prepared_build() {
      "https://github.com/suyi-92/mdd-sim-gateway" ]] || return 1
   [[ $(docker image inspect "$image" --format '{{index .Config.Labels "io.mdd-sim-gateway.runtime-fp"}}') == "$runtime_fp" ]] || return 1
   [[ $(docker image inspect "$image" --format '{{index .Config.Labels "io.mdd-sim-gateway.base-fp"}}') == "$base_fp" ]] || return 1
+  (cd "$source" && python3 -B -c 'from control.app.carrier_profiles import load_profiles
+if not load_profiles(): raise SystemExit("empty carrier profiles")') || return 1
+  docker run --rm --entrypoint /bin/sh "$image" -ec '
+    test -f /usr/lib/asterisk/modules/res_pjsip_logger.so
+    test -f /usr/lib/asterisk/modules/res_pjsip_outbound_registration.so
+    cat /opt/mdd-sim-gateway/carrier_profiles.json
+  ' | cmp -s - "$source/engine/carrier_profiles.json" || return 1
   "$root/venv/bin/pip" check >/dev/null 2>&1 || {
     warn "build verification failed: Control venv console scripts or dependencies are invalid"
     return 1
@@ -807,7 +814,7 @@ if (not isinstance(manifest_size, int) or isinstance(manifest_size, bool)
     raise SystemExit(1)
 if not str(value.get("asterisk", "")).startswith("Asterisk "):
     raise SystemExit(1)
-if not isinstance(value.get("asterisk_modules"), int) or value["asterisk_modules"] <= 20:
+if value["asterisk_modules"] != 128:
     raise SystemExit(1)
 PY
   lpac_binary_valid "$root/venv/bin/lpac"
@@ -842,7 +849,7 @@ prepare_build() {
   info "building WebUI in fixed Node container $NODE_BUILD_IMAGE"
   docker run --rm --network bridge -v "$source_dir/webui:/src:ro" -v "$temp/webui:/out" \
     "$NODE_BUILD_IMAGE" sh -euc '
-      mkdir /work; cp /src/package.json /src/package-lock.json /src/index.html /src/vite.config.js /work/;
+      mkdir /work; cp /src/package.json /src/package-lock.json /src/index.html /src/vite.config.js /src/eslint.config.js /work/;
       cp -a /src/src /src/public /src/tests /work/; cd /work; npm ci; npm run build; cp -a dist/. /out/'
   [[ -f "$temp/webui/index.html" ]] || die "WebUI build did not produce index.html"
 
@@ -874,7 +881,7 @@ prepare_build() {
     die "Engine Asterisk module set does not match the source keep-list"
   module_count=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])' <<< "$modules_contract")
   module_hash=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' <<< "$modules_contract")
-  ((module_count > 20)) || die "Engine Asterisk module count is unexpectedly low: $module_count"
+  ((module_count == 128)) || die "Engine Asterisk module count must be 128: $module_count"
   docker run --rm --entrypoint python3 "$image" -c 'import jinja2, requests, smartcard, cryptography, Crypto, panoramisk, serial, socks, card'
   docker run --rm --cap-add NET_ADMIN --device /dev/net/tun --entrypoint /bin/sh "$image" -c \
     'test -c /dev/net/tun; ip tuntap add dev mdd-build-test mode tun; ip link delete mdd-build-test'

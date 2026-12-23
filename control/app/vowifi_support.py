@@ -18,6 +18,8 @@ import socket
 import threading
 import time
 
+from . import carrier_profiles, config
+
 SUPPORTED = "supported"
 UNKNOWN = "unknown"
 UNSUPPORTED = "unsupported"
@@ -53,14 +55,47 @@ _cache: dict[str, tuple[float, str]] = {}
 _probing: set[str] = set()
 
 
+_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def unusable_epdg_address(address) -> bool:
+    """True when an address can never be a carrier's ePDG on the public internet.
+
+    Some carriers keep the standard ePDG name in their zone but point it at 127.0.0.1 (3HK,
+    issue #277) to say "no public ePDG". Handing such an answer to the engine makes it send
+    IKE into the loopback of whatever box relays it, and the line reports an ePDG that "did
+    not answer" -- which also reads as a broken exit. Private ranges are deliberately allowed:
+    a lab or operator-internal ePDG on a LAN is legitimate in direct mode.
+    """
+    try:
+        ip = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return True
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or ip.is_reserved or ip in _THIS_NETWORK or ip in _FAKE_IP_NETWORK)
+
+
+# Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN
+# (loaded from engine/carrier_profiles.json).
+CARRIER_EPDG_OVERRIDES = carrier_profiles.epdg_overrides()
+
+
 def epdg_fqdn(mcc: str, mnc: str) -> str:
-    return (f"epdg.epc.mnc{str(mnc).zfill(3)}.mcc{str(mcc).zfill(3)}"
-            ".pub.3gppnetwork.org")
+    mcc3 = str(mcc).zfill(3)
+    mnc3 = str(mnc).zfill(3)
+    override = carrier_profiles.epdg_override(mcc3, mnc3)
+    if override:
+        return override
+    return f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
 
 
 def lookup(fqdn: str) -> str:
     """"ok", "nxdomain" (the name does not exist), "placeholder" (the only answers are
-    loopback — the zone exists but the record is a dummy) or "error" (nothing learned)."""
+    loopback/unroutable — the zone exists but the record is a dummy) or "error" (nothing
+    learned)."""
     try:
         infos = socket.getaddrinfo(fqdn, None)
     except socket.gaierror as exc:
@@ -72,7 +107,7 @@ def lookup(fqdn: str) -> str:
     except OSError:
         return "error"
     addresses = {info[4][0] for info in infos}
-    if addresses and all(ipaddress.ip_address(addr).is_loopback for addr in addresses):
+    if addresses and all(unusable_epdg_address(addr) for addr in addresses):
         return "placeholder"
     return "ok"
 
@@ -135,12 +170,16 @@ def assess(mcc: str, mnc: str, fqdn: str = "", *, dns: str | None = None) -> dic
 
 def for_instance(inst: dict | None, *, probe_now: bool = False) -> dict:
     inst = inst or {}
-    mcc, mnc = str(inst.get("mcc") or ""), str(inst.get("mnc") or "")
+    mcc, mnc = str(inst.get("mcc") or ""), str(inst.get("mnc", ""))
     if not mcc:
         return assess("", "")
-    fqdn = str(inst.get("epdg") or "") or epdg_fqdn(mcc, mnc)
+    fqdn = config.epdg_address(inst) or epdg_fqdn(mcc, mnc)
     if table_reason(mcc, mnc):
         return assess(mcc, mnc, fqdn)
+    if inst.get("id"):
+        from . import egress
+        if egress.confirmed_line_route(inst):
+            return assess(mcc, mnc, fqdn, dns="ok")
     if probe_now:
         return assess(mcc, mnc, fqdn, dns=probe(fqdn))
     probe_in_background(fqdn)

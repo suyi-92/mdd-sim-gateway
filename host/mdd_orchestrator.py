@@ -373,6 +373,23 @@ PROXY_SERVER_DNS_IPS = tuple(value.strip() for value in os.environ.get(
 PROXY_SERVER_DNS_TIMEOUT = float(os.environ.get("MDD_PROXY_SERVER_DNS_TIMEOUT", "5"))
 PROXY_SERVER_DNS_CACHE_TTL = float(os.environ.get(
     "MDD_PROXY_SERVER_DNS_CACHE_TTL", "300"))
+
+
+def unusable_epdg_address(address: str) -> bool:
+    """Loopback/unspecified/link-local/multicast/reserved: never a carrier ePDG. Mirrors
+    control/app/vowifi_support.unusable_epdg_address (this host script stands alone)."""
+    try:
+        ip = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return True
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or ip.is_reserved
+                or any(ip in network for network in EPDG_FAKE_IP_NETWORKS)
+                or (ip.version == 4 and ip in ipaddress.ip_network("0.0.0.0/8")))
+
+
 # How long a node that just failed a line is kept out of the candidate pool.
 EXIT_RESELECT_COOLDOWN = float(os.environ.get("MDD_EXIT_RESELECT_COOLDOWN", "900"))
 EXIT_RESELECT_MAX_AGE = float(os.environ.get("MDD_EXIT_RESELECT_MAX_AGE", "600"))
@@ -428,6 +445,7 @@ BRIDGE_TERMINAL_FAILURE_ATTEMPTS = 3
 # Keep the force-kill fallback bounded below systemd's 90-second service stop timeout, but give
 # the child enough time to publish its stopped generation and release only its own channels.
 BRIDGE_STOP_GRACE_SECONDS = 75.0
+BRIDGE_REBUILD_TIMEOUT_SECONDS = 45.0
 UIM_READY_TIMEOUT_SECONDS = 8.0
 ESIM_CELLULAR_RECOVERY_SECONDS = float(
     os.environ.get("MDD_ESIM_CELLULAR_RECOVERY_SECONDS", "600"))
@@ -497,6 +515,10 @@ def _socks5_connect(proxy_host: str, proxy_port: int, target_host: str,
         raise
 
 
+class EpdgPlaceholderError(RuntimeError):
+    pass
+
+
 def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
     try:
         status = int(document.get("Status", -1))
@@ -505,12 +527,17 @@ def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
     if status != 0:
         raise RuntimeError(f"proxy DoH resolver returned DNS status {status}")
     addresses, ttls = set(), []
+    placeholders = []
     for answer in document.get("Answer") or []:
         if not isinstance(answer, dict) or answer.get("type") != 1:
             continue
         try:
             address = ipaddress.IPv4Address(str(answer.get("data") or ""))
         except ipaddress.AddressValueError:
+            continue
+        if unusable_epdg_address(address):
+            if not any(address in network for network in EPDG_FAKE_IP_NETWORKS):
+                placeholders.append(str(address))
             continue
         if not address.is_global:
             continue
@@ -519,6 +546,9 @@ def _parse_doh_ipv4(document: dict) -> tuple[list[str], float]:
             ttls.append(float(answer.get("TTL")))
         except (TypeError, ValueError):
             pass
+    if not addresses and placeholders:
+        raise EpdgPlaceholderError("ePDG DNS returned only placeholder addresses: "
+                                   + ", ".join(placeholders))
     if not addresses:
         raise RuntimeError("proxy DoH resolver returned no public IPv4 ePDG address")
     ttl = min(ttls) if ttls else EPDG_DOH_CACHE_TTL
@@ -1109,7 +1139,7 @@ class Orchestrator:
             return ""
         usb = Path("/sys/bus/usb/devices") / usb_path
         generation = assignment.get("usb_generation")
-        if generation and cls._usb_generation(usb) != generation:
+        if not generation or cls._usb_generation(usb) != generation:
             return ""
         for node in sorted(Path("/sys/class/usbmisc").glob("cdc-wdm*")):
             try:
@@ -1285,7 +1315,6 @@ class Orchestrator:
                 self._bridge_restart_status(
                     request, "failed", error="sim_access_cleanup_incomplete")
                 continue
-            self._bridge_restart_status(request, "stopped")
             self.log(f"stopped VPCD bridge for eUICC profile refresh: {device_id}")
             if uim_reset:
                 self._bridge_restart_status(request, "resetting_uim")
@@ -1296,6 +1325,9 @@ class Orchestrator:
                     continue
                 self.cellular_states.pop(device_id, None)
                 self.log(f"eSIM UIM reset completed for device {device_id}")
+            # Stop and QMI have independent deadlines. Persist the rebuild clock across spawn.
+            self._bridge_restart_status(request, "resetting_uim" if uim_reset else "stopped",
+                                        rebuild_started_at=time.time())
             if cellular_refresh:
                 now = time.time()
                 self._set_cellular_recovery(
@@ -1482,9 +1514,8 @@ class Orchestrator:
                 self._bridge_restarts.pop(request_id, None)
                 continue
             device_id = str(request.get("device_id") or "")
-            elapsed = now - float(request.get("started_at") or now)
-            limit = 45
-            if elapsed > limit:
+            started = request.get("rebuild_started_at", request.get("started_at"))
+            if started is None or now - float(started) > BRIDGE_REBUILD_TIMEOUT_SECONDS:
                 self._bridge_restart_status(
                     request, "failed", error="timed out rebuilding the VPCD bridge and SIM identity")
                 continue
@@ -1892,6 +1923,11 @@ class Orchestrator:
             observed_data_active = bool(cellular_state.get("data_active"))
             sim_missing = (cellular_state.get("sim_present") is False
                            and cellular_state.get("failed_reason") == "sim-missing")
+            cell_state = str(cellular_state.get("state") or "").lower()
+            data_transitioning = (
+                (target_data_active and not observed_data_active and cell_state in {"enabling", "connecting"})
+                or (not target_data_active and (observed_data_active or cell_state == "disconnecting"))
+            )
             # The bridge is no longer a VoWiFi actual: it runs for every present modem so
             # the card stays reachable. Comparing it against the VoWiFi switch would park
             # every switched-off modem in "stopping" forever.
@@ -1907,7 +1943,7 @@ class Orchestrator:
             recovery_failed = cellular_recovery.get("state") == "failed"
             device_transitioning = bool(not recovery_failed and (
                 transitioning or (not degraded and device_id not in self._modem_failed and
-                present and (target_data_active != observed_data_active or
+                present and (data_transitioning or
                              (not sim_missing and backend_active
                               and radio_enabled is not None and
                               bool(wanted.get("flight_mode")) == radio_enabled) or
@@ -2230,7 +2266,7 @@ class Orchestrator:
         failure = self._bridge_failures.get(hwid)
         if not failure:
             return True
-        delay = min(BRIDGE_RETRY_BASE_SECONDS * (2 ** (failure["count"] - 1)),
+        delay = min(BRIDGE_RETRY_BASE_SECONDS * (2 ** min(failure["count"] - 1, 6)),
                     BRIDGE_RETRY_CEILING_SECONDS)
         return time.time() - failure["at"] >= delay
 
@@ -4226,9 +4262,11 @@ class Orchestrator:
             system_error = exc
         fake = {value for value in result if any(
             ipaddress.IPv4Address(value) in network for network in EPDG_FAKE_IP_NETWORKS)}
-        if result and not fake:
+        if result and not fake and (host in result or any(not unusable_epdg_address(ip) for ip in result)):
             return sorted(result)
         if not proxy_host or not int(proxy_port or 0):
+            if fake:
+                raise RuntimeError("ePDG DNS returned a Fake-IP without a country exit resolver")
             if system_error:
                 raise RuntimeError(f"ePDG DNS lookup failed: {system_error}") from system_error
             return sorted(result)
@@ -4241,6 +4279,8 @@ class Orchestrator:
         try:
             addresses, ttl = resolve_ipv4_via_socks_doh(
                 host, proxy_host, int(proxy_port), EPDG_DOH_TIMEOUT)
+        except EpdgPlaceholderError:
+            raise
         except RuntimeError as exc:
             prefix = "ePDG DNS returned a Fake-IP" if fake else "ePDG DNS lookup failed"
             raise RuntimeError(f"{prefix}; proxy resolution failed: {exc}") from exc
@@ -4292,6 +4332,8 @@ class Orchestrator:
 
     def reconcile_proxy(self, desired: dict):
         proxy = desired.get("proxy") or {}
+        fingerprint = hashlib.sha256(json.dumps(
+            proxy, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
         lines_status, wanted, owners = {}, set(), {}
         exits_state = {}
         try:
@@ -4303,6 +4345,7 @@ class Orchestrator:
                 for line in desired.get("lines") or []:
                     lines_status[str(line.get("id"))] = {"ready": True, "mode": "direct"}
                 atomic_json(self.status_path, {"updated_at": int(time.time()), "enabled": False,
+                                               "config_fingerprint": fingerprint,
                                                "exits": {}, "lines": lines_status})
                 return
             config, exits_state = self.build_proxy_config(proxy)
@@ -4348,9 +4391,15 @@ class Orchestrator:
                     state = {"ready": True, "mode": "disabled"}
                 elif exit_state.get("ready") and exit_state.get("mode") != "direct":
                     try:
-                        resolved = self.resolve(host, str(exit_state.get("proxy_host") or ""),
-                                                int(exit_state.get("proxy_port") or 0))
-                        if not resolved: raise RuntimeError("ePDG DNS returned no IPv4 address")
+                        state["epdg"] = host
+                        answers = self.resolve(host, str(exit_state.get("proxy_host") or ""),
+                                               int(exit_state.get("proxy_port") or 0))
+                        if not answers:
+                            raise RuntimeError("ePDG DNS returned no IPv4 address")
+                        resolved = [ip for ip in answers if not unusable_epdg_address(ip)]
+                        if not resolved:
+                            raise EpdgPlaceholderError("ePDG DNS returned only placeholder addresses: "
+                                                       + ", ".join(answers))
                         addresses = self.retained_epdg_addresses(f"{country}:{host}", resolved)
                         iface = exit_state["interface"]
                         for ip in addresses:
@@ -4362,10 +4411,12 @@ class Orchestrator:
                                     continue
                                 raise RuntimeError(f"ePDG {ip} is already assigned to another country exit")
                             owners[ip] = iface; wanted.add((ip, iface))
-                        state["epdg"] = host
                         # What DNS says right now vs everything kept routed for live tunnels.
                         state["addresses"] = resolved
                         state["routed_addresses"] = addresses
+                    except EpdgPlaceholderError as exc:
+                        state = {**state, "ready": False, "terminal": True,
+                                 "error_code": "epdg_placeholder", "error": str(exc)}
                     except Exception as exc:
                         state = {**state, "ready": False, "error": str(exc)}
                 lines_status[iid] = state
@@ -4380,6 +4431,7 @@ class Orchestrator:
                 if state.get("mode") != "direct" and state.get("ready"):
                     exits_state[country] = {**state, "ready": False, "error": str(exc)}
         atomic_json(self.status_path, {"updated_at": int(time.time()), "enabled": True,
+                                       "config_fingerprint": fingerprint,
                                        "exits": exits_state, "lines": lines_status})
 
     def usb_modems(self, hardware: dict) -> list[dict]:
@@ -4720,7 +4772,7 @@ class Orchestrator:
         # line exists. Tying the bridge to that switch therefore deadlocked every fresh
         # modem, and turning VoWiFi off to run an eSIM operation emptied the reader under
         # it. Bridges follow the hardware instead: every present modem gets one.
-        live_ids = {m["id"] for m in modems}
+        renumbered = {}
         for hwid in list(self.bridges):
             proc = self.bridges[hwid]
             exited = proc.poll() is not None
@@ -4732,6 +4784,21 @@ class Orchestrator:
             # pcscd no longer listens on, so a port change has to respawn it.
             moved = (hwid in live_ids
                      and self.bridge_ports.get(hwid) != assignments[hwid]["base_port"])
+            if not moved and not exited and through_modemmanager and generations.get(hwid):
+                cmd = self._bridge_commands.get(hwid) or []
+                args = dict(zip(cmd, cmd[1:]))
+                old_mm = args.get("--modemmanager")
+                if old_mm and args.get("--usb-generation") == generations[hwid]:
+                    try:
+                        current = self.modemmanager_modem_for_tty(
+                            assignments[hwid]["tty"], timeout=MODEMMANAGER_QUERY_TIMEOUT_SECONDS)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if current and current != old_mm:
+                        renumbered[hwid] = current
+                        self.stop_bridge(hwid)
+                        self._bridge_started.pop(hwid, None)
+                        continue
             if hwid not in live_ids or moved or exited:
                 self.bridges.pop(hwid)
                 self.bridge_ports.pop(hwid, None)
@@ -4754,7 +4821,7 @@ class Orchestrator:
                        "--usb-generation", str(modem.get("usb_generation") or "")]
             if through_modemmanager:
                 try:
-                    mm_modem = self.modemmanager_modem_for_tty(
+                    mm_modem = renumbered.get(modem["id"]) or self.modemmanager_modem_for_tty(
                         modem["tty"], timeout=MODEMMANAGER_QUERY_TIMEOUT_SECONDS)
                 except (OSError, subprocess.SubprocessError) as exc:
                     # A timed-out observation does not prove MM released this AT port.

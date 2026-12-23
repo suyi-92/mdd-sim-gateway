@@ -73,6 +73,7 @@ class RuntimeCapacityTests(unittest.TestCase):
         self.enterContext(patch.object(engine.egress, 'ensure_line', return_value={}))
         self.enterContext(patch.object(engine, '_host_pcsclite_library', return_value='/fixture/libpcsclite.so.1'))
         self.enterContext(patch.object(engine, 'capture_diagnostics'))
+        self.enterContext(patch.object(engine.engine_retirement, 'retire', side_effect=lambda c: c.remove()))
         self.enterContext(patch.object(engine, 'PCSC_RELEASE_SETTLE_SECONDS', 0))
         self.enterContext(patch.object(config, '_host_port_free', return_value=True))
 
@@ -146,6 +147,30 @@ class RuntimeCapacityTests(unittest.TestCase):
         self.assertFalse(engine.stop('1', expected_container_id='stale-generation'))
         with self.assertRaises(config.LineLimitError):
             self.start(2)
+
+    def test_slow_retirement_keeps_its_slot_but_allows_another_start(self):
+        config.update_settings({'max_sim_lines': 2})
+        for iid in (1, 2, 3):
+            self.line(iid)
+        self.start(1)
+        entered, release = threading.Event(), threading.Event()
+
+        def retire(container):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            container.remove()
+
+        with ThreadPoolExecutor(2) as pool, patch.object(engine.engine_retirement, 'retire', side_effect=retire):
+            stop = pool.submit(engine.stop, '1')
+            try:
+                self.assertTrue(entered.wait(5))
+                pool.submit(self.start, 2).result(timeout=2)
+                with self.assertRaises(config.LineLimitError):
+                    self.start(3)
+            finally:
+                release.set()
+            self.assertTrue(stop.result(timeout=5))
+        self.start(3)
 
     def test_two_inflight_starts_cannot_lease_the_same_ports(self):
         self.line(1); self.line(2)

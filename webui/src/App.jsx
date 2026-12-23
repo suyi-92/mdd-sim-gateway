@@ -43,16 +43,18 @@ function mergeLiveLineStatus(device, status) {
   const currentCapability = device.capabilities?.vowifi || {}
   const isDraft = device.provisioning?.state === 'draft'
   const presentation = status?.presentation || {}
-  // A draft has two simultaneously true backend facts: its engine is stopped and automatic
-  // setup is waiting for required SIM/hardware fields.  The periodic device snapshot exposes
-  // the useful provisioning explanation, while a generic live STOPPED event only describes
-  // the engine.  Preserve the draft explanation so those two feeds cannot make the card text
-  // alternate every few seconds.
-  const actual = isDraft
+  // A generic engine stop carries no provisioning or carrier explanation.
+  const unsupportedIdle = currentCapability.support?.status === 'unsupported'
+    && currentCapability.desired === false
+    && String(status?.state || '').toUpperCase() === 'STOPPED'
+  const keepSnapshot = isDraft || unsupportedIdle
+  const actual = keepSnapshot
     ? (currentCapability.actual || 'off')
     : lineCapabilityState(status, currentCapability.desired !== false)
-  const reason = isDraft
-    ? (currentCapability.reason || 'Automatic setup is waiting for SIM or hardware information')
+  const reason = keepSnapshot
+    ? (currentCapability.reason || (isDraft
+      ? 'Automatic setup is waiting for SIM or hardware information'
+      : currentCapability.support.reason || ''))
     : (presentation.reason || status.reason || '')
   return {
     ...device,

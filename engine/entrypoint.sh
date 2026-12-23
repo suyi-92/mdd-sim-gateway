@@ -16,6 +16,8 @@ set -u
 umask 077
 export MDD_ENGINE_SESSION
 MDD_ENGINE_SESSION=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+# The PID 1 supervisor owns shutdown even while this shell waits for the SIM.
+trap 'exit 0' TERM INT
 
 export MDD_RUNDIR="${MDD_RUNDIR:-/run/mdd-sim-gateway}"
 # /logs is bind-mounted from the host and survives both a container restart and a rebuild, so
@@ -82,6 +84,11 @@ rotate_asterisk_logs() {
 
 rotate_asterisk_logs
 
+# Optional expiring recorder. Its request and pseudonymized evidence live in /logs,
+# so one recording continues across supervised engine rebuilds. Idle sessions only
+# poll a small private request file; raw SIP logging is never enabled.
+python3 -u /usr/local/bin/vowifi_trace.py &
+
 # --- 1. Render configs from /config/instance.json --------------------------------
 log "rendering configs..."
 python3 /usr/local/bin/render.py || { log "render failed"; exit 1; }
@@ -147,7 +154,7 @@ rm -f "$MDD_RUNDIR/swu.ctl" "$MDD_RUNDIR/swu_status.json"
 SWU_STABLE_SECONDS="${SWU_STABLE_SECONDS:-120}"
 (
   backoff=4
-  while true; do
+  while [ ! -e /run/mdd-engine-draining ]; do
     log "swu_ike starting"
     started=$(date +%s)
     python3 -u /usr/local/bin/swu_ike.py \

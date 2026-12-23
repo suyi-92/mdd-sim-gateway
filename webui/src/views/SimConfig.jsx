@@ -5,7 +5,7 @@ import { useI18n } from '../i18n.jsx'
 
 const emptyInstance = () => ({
   id: '', name: '', imsi: '', mcc: '', mnc: '', imei: '', imeisv: '', pin: '', reader: '', proxy_country: '',
-  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', idr_mode: 'apn', cp_mode: 'auto',
+  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', epdg: '', idr_mode: 'auto', cp_mode: 'auto',
   sip: { webrtc: { enable: true } },
   debug: { asterisk: false, charon: false },
 })
@@ -87,7 +87,7 @@ export default function SimConfig({ instances, selected, refresh, onInstanceSave
       return
     }
     setCreating(managedSelected.provisioning_state === 'draft')
-    setForm({ ...emptyInstance(), ...managedSelected })
+    setForm({ ...emptyInstance(), ...managedSelected, epdg: managedSelected.epdg ?? managedSelected.epdg_address ?? '' })
   }, [managedSelected?.id, managedSelected?.provisioning_state, targetDevice?.present])
   useEffect(() => { setNumberDirty(false) }, [managedSelected?.id])
   useEffect(() => {
@@ -193,6 +193,8 @@ export default function SimConfig({ instances, selected, refresh, onInstanceSave
     setSaving(true)
     try {
       const body = { ...form, mnc: String(form.mnc).padStart(3, '0') }
+      body.epdg_address = form.epdg.trim()
+      delete body.epdg
       const editedNumber = String(form.msisdn || '').trim() !== String(managedSelected?.msisdn || '').trim()
       if (editedNumber) body.msisdn_source = String(form.msisdn || '').trim() ? 'manual' : ''
       // Strip runtime-only fields that ride along on the instance object from /api/instances
@@ -375,8 +377,13 @@ export default function SimConfig({ instances, selected, refresh, onInstanceSave
           </Field>
           {!creating && <Field label={t('Reader match')}><input className="mono" value={form.reader} onChange={(e) => upd({ reader: e.target.value })} placeholder="imsi:302..." /></Field>}
           <Field label="APN"><input className="mono" value={form.apn ?? 'ims'} onChange={(e) => upd({ apn: e.target.value })} placeholder="ims" /></Field>
+          <Field label={t('ePDG address')}>
+            <input className="mono" value={form.epdg ?? ''} onChange={(e) => upd({ epdg: e.target.value })}
+              placeholder={t('Automatic carrier default')} />
+          </Field>
           <Field label={t('ePDG identity (IDr)')}>
-            <select value={form.idr_mode ?? 'apn'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+            <select value={form.idr_mode || 'auto'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+              <option value="auto">{t('Automatic carrier default')}</option>
               <option value="apn">{t('Bare APN (default)')}</option>
               <option value="fqdn">APN-FQDN</option>
             </select>
@@ -401,6 +408,7 @@ export default function SimConfig({ instances, selected, refresh, onInstanceSave
             ? t('A smart-card reader has no hardware IMEI. MDD will omit DEVICE_IDENTITY; configure one only if it truthfully belongs to the equipment and your carrier requires it.')
             : t('Set a 15-digit IMEI on the Hardware tab before starting VoWiFi.')}</p>
         <div className="u-help-stack">
+          <div>{t('Leave ePDG address empty to use the carrier default. Set a custom hostname or IPv4 only when the carrier uses a non-standard ePDG.')}</div>
           <div>{t('IDr help')}</div>
           <div>{t('IMS address family help')}</div>
         </div>

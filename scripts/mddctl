@@ -130,13 +130,21 @@ stop_runtime() {
   systemctl stop "$CONTROL_UNIT" >/dev/null 2>&1 || warn "systemd reported an error while stopping $CONTROL_UNIT"
   service_is_active "$ORCHESTRATOR_UNIT" && die "$ORCHESTRATOR_UNIT did not stop"
   service_is_active "$CONTROL_UNIT" && die "$CONTROL_UNIT did not stop"
-  local output
-  local -a ids=()
-  output=$(running_managed_containers) || die "could not list running managed Engine containers"
-  [[ -z "$output" ]] || mapfile -t ids <<< "$output"
-  ((${#ids[@]} == 0)) || docker stop "${ids[@]}" >/dev/null
-  output=$(running_managed_containers) || die "could not verify managed Engine container state"
-  [[ -z "$output" ]] || die "managed Engine containers did not stop"
+  local output mode=--stop-all list=running_managed_containers source="$INSTALL_DIR"
+  case "$command" in
+    update|restore|uninstall) mode=--all; list=managed_containers ;;
+  esac
+  output=$("$list") || die "could not list managed Engine containers"
+  [[ -n "$output" ]] || return 0
+  if [[ -n "$BOOTSTRAP_VERIFY_INSTALLER" ]]; then source="$MDDCTL_SOURCE_ROOT"; fi
+  local helper="$source/control/app/engine_retirement.py"
+  [[ -f "$helper" && ! -L "$helper" && -x "$INSTALL_DIR/.venv/bin/python" ]] || \
+    die "shutdown_pending: verified Engine retirement helper unavailable"
+  env -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH -u DOCKER_API_VERSION \
+    DOCKER_HOST=unix:///var/run/docker.sock "$INSTALL_DIR/.venv/bin/python" -I "$helper" "$mode" "$DATA_DIR" || \
+    die "shutdown_pending: could not confirm Engine retirement"
+  output=$("$list") || die "could not verify managed Engine container state"
+  [[ -z "$output" ]] || die "shutdown_pending: managed Engine containers remain"
 }
 
 start_runtime() {
@@ -356,7 +364,9 @@ restore_archive() {
   restore_cleanup() {
     local code=${1:-1}
     trap - EXIT HUP INT TERM
-    if ((runtime_remembered)); then stop_runtime >/dev/null 2>&1 || true; fi
+    if ((runtime_remembered)) && ! (stop_runtime); then
+      die "restore rollback blocked by pending shutdown; previous data remains at $old"
+    fi
     if ((switched)) && [[ -n "$old" && -d "$old" ]]; then
       if [[ -e "$DATA_DIR" ]]; then
         failed_data="${DATA_DIR}.failed-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -858,7 +868,7 @@ cmd_update() {
     if ((UPDATE_TRANSACTION_ARMED)); then
       warn "update did not complete; restoring the verified $UPDATE_OLD generation"
       if ! (stop_runtime) >/dev/null 2>&1; then
-        warn "rollback could not fully stop the failed generation; continuing bounded recovery"
+        die "rollback blocked by pending shutdown; snapshot retained at $UPDATE_SNAPSHOT"
       fi
       if [[ -n "$UPDATE_RULE_BACKUP" ]]; then
         if ! python3 "$UPDATE_RULE_HELPER" restore --backup "$UPDATE_RULE_BACKUP"; then
@@ -1013,10 +1023,9 @@ cmd_uninstall() {
     done < "$STATE_DIR/firewall-created"
   fi
   local output path
-  local -a ids=() images=()
+  local -a images=()
   output=$(managed_containers) || die "could not list managed Engine containers during uninstall"
-  [[ -z "$output" ]] || mapfile -t ids <<< "$output"
-  ((${#ids[@]} == 0)) || docker rm -f "${ids[@]}" >/dev/null
+  [[ -z "$output" ]] || die "shutdown_pending: managed Engine containers remain"
   output=$(docker image ls --format '{{.Repository}}:{{.Tag}}') || die "could not list Docker images during uninstall"
   output=$(grep '^mdd-sim-gateway/engine:' <<< "$output" || true)
   [[ -z "$output" ]] || mapfile -t images <<< "$output"

@@ -13,7 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from control.app import egress
+from control.app import carrier_profiles, config, egress, failover, vowifi_support
+from control.app.egress_contract import proxy_fingerprint
+from engine import render
 from host import mdd_orchestrator as orch
 from host.mdd_orchestrator import (Orchestrator, clash_outbound, node_needs_xray,
                                    parse_manual_outbound, parse_proxy_url, parse_share_link,
@@ -56,16 +58,108 @@ class CountryEgressTests(unittest.TestCase):
     def test_epdg_name(self):
         self.assertEqual(egress.epdg_for({"mcc": "310", "mnc": "260"}),
                          "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org")
+        self.assertEqual(egress.epdg_for({"mcc": "454", "mnc": "00"}),
+                         "epdg.epc.mnc000.mcc454.pub.3gppnetwork.org")
+        self.assertEqual(egress.epdg_for({"mcc": 454, "mnc": 0}),
+                         "epdg.epc.mnc000.mcc454.pub.3gppnetwork.org")
+        self.assertEqual(egress.epdg_for({"mcc": "460", "mnc": "000"}),
+                         "epdg.epc.mnc000.mcc460.pub.3gppnetwork.org")
+        self.assertEqual(egress.epdg_for({"mcc": "454", "mnc": "00",
+                                          "epdg": " epdg.custom.example.org "}),
+                         "epdg.custom.example.org")
+        for invalid in (
+            {},
+            {"mcc": "454"},
+            {"mnc": "00"},
+            {"mcc": "000", "mnc": "01"},
+            {"mcc": "00", "mnc": "00"},
+            {"mcc": "abc", "mnc": "00"},
+            {"mcc": "454", "mnc": "xy"},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(egress.epdg_for(invalid), "")
 
     def test_zero_mnc_is_a_valid_network_not_a_missing_identity(self):
+        self.assertEqual(carrier_profiles.canonical_key(454, 0), "454-000")
         for mnc in ("00", "000"):
             with self.subTest(mnc=mnc):
                 self.assertEqual(egress.epdg_for({"mcc": "454", "mnc": mnc}),
                                  "epdg.epc.mnc000.mcc454.pub.3gppnetwork.org")
         for mcc, mnc in (("454", ""), ("", "00"), ("000", "00"),
-                         ("454", "invalid"), ("454", "0000")):
+                         ("454", "invalid"), ("454", "0000"), ("454", False),
+                         ("454", -1), ("454", 1000), ("454", "１0"), ("45", "03")):
             with self.subTest(mcc=mcc, mnc=mnc):
                 self.assertEqual(egress.epdg_for({"mcc": mcc, "mnc": mnc}), "")
+
+    def test_3hk_uses_one_dynamic_profile_and_explicit_overrides_can_be_cleared(self):
+        self.assertEqual(carrier_profiles.DATA_PATH, Path(__file__).resolve().parents[1]
+                         / "engine" / "carrier_profiles.json")
+        self.assertEqual(render.load_carrier_epdg_overrides(), carrier_profiles.epdg_overrides())
+        with tempfile.TemporaryDirectory() as temp, patch.object(config, "DATA_DIR", temp), \
+                patch.object(config, "CONFIG_PATH", str(Path(temp) / "config.yaml")), \
+                patch.object(config, "internal_event_token", return_value=""):
+            saved = config.upsert_instance({"mcc": "454", "mnc": "03", "imsi": ""})
+            self.assertNotIn("epdg", saved)
+            self.assertNotIn("idr_mode", saved)
+            self.assertNotIn("pani", saved["sip"])
+            for mnc in ("03", "003", 3):
+                self.assertEqual(egress.epdg_for({**saved, "mnc": mnc}), "wlan.three.com.hk")
+                self.assertEqual(render.default_epdg_fqdn(454, mnc), "wlan.three.com.hk")
+            rendered = config.render_instance_json(saved, {})
+            self.assertEqual(rendered["epdg"], "wlan.three.com.hk")
+            self.assertEqual(rendered["cp_mode_order"], "dual,v6,v4")
+            self.assertIn("country=HK", rendered["sip"]["pani"])
+            self.assertFalse(rendered["sip"]["access_type"])
+            custom = config.upsert_instance({"id": saved["id"], "epdg_address": " Peer.Example. ",
+                                             "idr_mode": "fqdn"})
+            self.assertEqual(egress.epdg_for(custom), "peer.example")
+            self.assertEqual(config.render_instance_json(custom, {})["idr_mode"], "fqdn")
+            cleared = config.upsert_instance({"id": saved["id"], "epdg_address": "", "idr_mode": "auto"})
+            self.assertNotIn("epdg", cleared)
+            self.assertNotIn("idr_mode", cleared)
+            self.assertEqual(egress.epdg_for(cleared), "wlan.three.com.hk")
+
+    def test_mtu_defaults_and_saved_settings(self):
+        with patch.dict(os.environ, {"SWU_TUN_MTU": "1400"}):
+            self.assertEqual(config.vowifi_mtu({}), 1400)
+            for value in (1280, 1300, 1500):
+                self.assertEqual(config.vowifi_mtu({"vowifi_mtu": value}), value)
+            for value in (1279, 1501, True, "1400"):
+                self.assertEqual(config.vowifi_mtu({"vowifi_mtu": value}), 1280)
+        with patch.dict(os.environ, {"SWU_TUN_MTU": ""}):
+            self.assertEqual(config.vowifi_mtu({}), 1280)
+
+    def test_runtime_probe_monitoring_does_not_unlock_a_pinned_exit(self):
+        inst = {"mcc": "234", "mnc": "10"}
+        proxy = {"enabled": True, "exits": {"gb": {"enabled": True, "mode": "subscription"}}}
+        settings = {"proxy": proxy}
+        selected = {"ready": True, "node": "one", "node_tag": "gb-1", "mode": "subscription",
+                    "selection": "manual", "candidates": ["one"], "proxy_host": "127.0.0.1",
+                    "proxy_port": 1080, "config_revision": egress.country_exit_revision(proxy, "gb")}
+        state = {"enabled": True, "updated_at": time.time(), "exits": {"gb": selected},
+                 "config_fingerprint": proxy_fingerprint(proxy)}
+        with patch.object(egress, "status", return_value=state):
+            self.assertEqual(egress.runtime_probe_context(inst, settings)["node"], "one")
+            self.assertIsNone(egress.exit_probe_context(inst, settings))
+            selected["selection"] = "managed"
+            self.assertIsNone(egress.exit_probe_context(inst, settings))
+            selected["candidates"].append("two")
+            self.assertEqual(egress.exit_probe_context(inst, settings)["node"], "one")
+            for obj, key, value in ((state, "config_fingerprint", "stale"),
+                                    (selected, "config_revision", "stale"),
+                                    (selected, "proxy_host", "other.example")):
+                with patch.dict(obj, {key: value}):
+                    self.assertNotIn("proxy_host", egress.runtime_probe_context(inst, settings))
+                    self.assertIsNone(egress.exit_probe_context(inst, settings))
+
+    def test_confirmed_proxy_route_outranks_cached_host_dns(self):
+        inst = {"id": "1", "mcc": "454", "mnc": "03"}
+        with patch.object(egress, "confirmed_line_route", return_value={"ready": True}), \
+                patch.object(vowifi_support, "cached", return_value="placeholder"), \
+                patch.object(vowifi_support, "probe") as lookup:
+            self.assertEqual(vowifi_support.for_instance(inst, probe_now=True)["status"],
+                             vowifi_support.SUPPORTED)
+            lookup.assert_not_called()
 
     def test_manual_proxy_url(self):
         outbound = parse_proxy_url("socks5://alice:secret@127.0.0.1:1080", "exit-gb")
@@ -538,6 +632,32 @@ class EpdgFakeIpResolutionTests(unittest.TestCase):
                                  side_effect=RuntimeError("timeout")):
                 with self.assertRaisesRegex(RuntimeError, "Fake-IP.*proxy resolution failed"):
                     app.resolve("epdg.example", "172.17.0.1", 22157)
+
+    def test_proxy_placeholders_are_terminal_and_never_installed_as_routes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Orchestrator(Path(temp), Path.cwd(), dry_run=True)
+            proxy = {"enabled": True, "exits": {"hk": {"enabled": True, "mode": "manual"}}}
+            settings = {"proxy": proxy}
+            inst = {"id": "1", "mcc": "454", "mnc": "03"}
+            selected = {"ready": True, "mode": "manual", "interface": "mdd-hk",
+                        "proxy_host": "127.0.0.1", "proxy_port": 1080,
+                        "config_revision": egress.country_exit_revision(proxy, "hk")}
+            with patch.object(app, "build_proxy_config", return_value=({}, {"hk": selected})), \
+                    patch.object(app, "apply_singbox"), patch.object(app, "apply_routes") as routes, \
+                    patch.object(orch.socket, "getaddrinfo", return_value=self._answer("198.18.1.1")), \
+                    patch.object(orch, "resolve_ipv4_via_socks_doh", side_effect=lambda *_:
+                                 orch._parse_doh_ipv4({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]})):
+                app.reconcile_proxy(egress.desired_document([inst], settings))
+            routes.assert_called_once_with(set())
+            state = json.loads(app.status_path.read_text())
+            self.assertEqual(state["config_fingerprint"], proxy_fingerprint(proxy))
+            self.assertEqual(state["lines"]["1"]["error_code"], "epdg_placeholder")
+            self.assertEqual(state["lines"]["1"]["epdg"], "wlan.three.com.hk")
+            with patch.object(egress, "publish"), patch.object(egress, "status", return_value=state):
+                with self.assertRaises(egress.EpdgPlaceholderError):
+                    egress.ensure_line(inst, settings, timeout=1)
+            self.assertEqual(failover.classify("DOWN", 4, reason_code="epdg_placeholder"),
+                             failover.BLAMES_ELSEWHERE)
 
     def test_doh_parser_keeps_only_public_a_records(self):
         addresses, ttl = orch._parse_doh_ipv4({
@@ -1069,6 +1189,9 @@ class IdleBackoffTests(unittest.TestCase):
                 clock[0] += seconds
                 if len(slept) == 2:              # an operator saves settings mid-wait
                     app.desired_path.write_text('{"changed": true}')
+                    # Advancing the fake clock must advance the watched file as well:
+                    # two immediate writes can share one Linux filesystem clock tick.
+                    os.utime(app.desired_path, (clock[0], clock[0]))
 
             with patch.object(app._stop_event, "wait", side_effect=fake_sleep), \
                     patch("host.mdd_orchestrator.time.time", lambda: clock[0]):
@@ -1436,6 +1559,21 @@ class UdpProbeTargetTests(unittest.TestCase):
                      "stun.cloudflare.com", "stun.l.google.com"):
             self.assertIn(name, message)
         self.assertEqual(message.count("attempts"), len(egress.udp_probe_plan()))
+
+    def test_only_silence_across_both_rounds_is_advisory(self):
+        plan = [("dns", "resolver.example", 53), ("stun", "stun.example", 3478)]
+        for hard_at in (None, 0, 3):
+            outcomes = [egress.UdpProbeUnanswered("timed out") for _ in range(4)]
+            if hard_at is not None:
+                outcomes[hard_at] = ConnectionRefusedError("refused")
+            with self.subTest(hard_at=hard_at), patch.object(egress, "udp_probe_plan", return_value=plan), \
+                    patch.object(egress, "_udp_probe_once", side_effect=outcomes) as probe, \
+                    patch.object(egress.time, "sleep"), self.assertRaises(egress.EgressError) as caught:
+                egress.test_udp_proxy("127.0.0.1", 1080)
+            self.assertEqual(probe.call_count, 4)
+            self.assertEqual(isinstance(caught.exception, egress.UdpProbeUnanswered), hard_at is None)
+            if hard_at is not None:
+                self.assertIn("refused", str(caught.exception))
 
     def test_a_silent_cold_generation_gets_one_bounded_confirmation_pass(self):
         plan = egress.udp_probe_plan()

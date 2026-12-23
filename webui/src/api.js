@@ -194,6 +194,7 @@ export const api = {
   liveTranslationStatus: () => j('GET', '/api/live-translation/status'),
   createLiveTranslationSession: () => j('POST', '/api/live-translation/session', {}),
   egressStatus: () => j('GET', '/api/egress/status'),
+  checkProxyHealth: (id) => j('POST', `/api/instances/${encodeURIComponent(id)}/proxy-health/check`, {}),
   testEgress: (country) => j('POST', `/api/egress/${encodeURIComponent(country)}/test`, {}),
   testProxyProfile: (profileId, profile) => j('POST', `/api/egress/profile/${encodeURIComponent(profileId)}/test`, profile || {}),
   refreshEgress: () => j('POST', '/api/egress/refresh', {}),
@@ -215,6 +216,10 @@ export const api = {
   maintenance: (action) => j('POST', '/api/system/maintenance', { action }),
   restartProgress: () => j('GET', '/api/system/maintenance/restart-progress'),
   supportBundleUrl: '/api/diagnostics/support-bundle',
+  vowifiTrace: (id) => j('GET', `/api/instances/${encodeURIComponent(id)}/diagnostics/vowifi-trace`),
+  startVowifiTrace: (id, minutes = 60) => j('POST', `/api/instances/${encodeURIComponent(id)}/diagnostics/vowifi-trace`, { minutes }),
+  stopVowifiTrace: (id) => j('DELETE', `/api/instances/${encodeURIComponent(id)}/diagnostics/vowifi-trace`),
+  markVowifiTrace: (id, result) => j('POST', `/api/instances/${encodeURIComponent(id)}/diagnostics/vowifi-trace/markers`, { result }),
 
   instances: () => poll('instances', '/api/instances'),
   cards: () => poll('cards', '/api/cards'),

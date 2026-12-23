@@ -35,6 +35,7 @@ from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette import formparsers as starlette_formparsers
 
+from . import carrier_profiles, engine_retirement, proxy_health, vowifi_trace
 from . import config as cfg
 from . import (store, engine, status as status_mod, sim, card, notify_push, lpa, auth,
                estkme, usbreader, egress, device_state, operations, cellular_sms,
@@ -53,8 +54,9 @@ from .runtime import RuntimeRegistry
 STATUS_OK_GRACE_SECONDS = 20
 STATUS_POLL_FAST_SECONDS = 4.0
 STATUS_POLL_HEALTHY_SECONDS = 15.0
+# Cover bridge stop (75s), three bounded QMI calls + readiness (83s) and rebuild (45s).
 ESIM_BRIDGE_RESTART_TIMEOUT = float(
-    os.environ.get("MDD_ESIM_BRIDGE_RESTART_TIMEOUT", "110"))
+    os.environ.get("MDD_ESIM_BRIDGE_RESTART_TIMEOUT", "220"))
 ESIM_CARD_REFRESH_ATTEMPTS = int(
     os.environ.get("MDD_ESIM_CARD_REFRESH_ATTEMPTS", "12"))
 ESIM_CARD_REFRESH_INTERVAL = float(
@@ -582,11 +584,8 @@ def _ensure_card_draft(info: dict) -> dict | None:
         "proxy_country": "",
         "enabled": False,
         "apn": "ims",
-        "idr_mode": "apn",
         "cp_mode": "auto",
-        "sip": {**cfg.carrier_sip_defaults(
-                    mcc, mnc, iccid, _carrier_identity(info)),
-                "listen_addr": "0.0.0.0", "transport": "udp", "external": [],
+        "sip": {"listen_addr": "0.0.0.0", "transport": "udp", "external": [],
                 "webrtc": {"enable": True}},
         "debug": {"asterisk": False, "charon": False},
     }, unique_name=True)
@@ -648,6 +647,7 @@ class Hub:
         self.reg_unanswered_recovery_at: dict[str, float] = {}
         self.status_cache: dict[str, dict] = {}  # background sampled; HTTP never probes devices
         self.status_sampled_at: dict[str, float] = {}  # last authoritative status observation
+        self.proxy_health = proxy_health.Monitor()
         self._pushed_calls: set[int] = set() # call-record ids already push-notified (dedupe)
         # Separate from _pushed_calls: one call legitimately raises BOTH an incoming_call (on
         # the first INVITE) and a missed_call (when it ends unanswered), so they cannot share
@@ -681,6 +681,15 @@ class Hub:
         # When each line last became healthy, so a failure can be attributed. A line that
         # carried IMS for a long time and then broke is not evidence against its exit node.
         self.ok_since: dict[str, float] = {}
+        # Country -> the exit (node, config) a line was last seen registered over, and when.
+        # Outlives the line's own healthy stretch on purpose: a restart that fails right after
+        # a registration must not let an unanswered public DNS/STUN probe condemn a node that
+        # blocks public probes while carrying IKE and SIP (issue #275).
+        self.exit_carried_ims: dict[str, dict] = {}
+        # Set of _EXIT_IDENTITY tuples that have answered a public DNS/STUN UDP probe.
+        # Kept per node identity (not one per country) so rotating A -> B -> A retains
+        # A's pass history; superseded config fingerprints for the country are pruned.
+        self.exit_probe_passed: set[tuple] = set()
         # Latest host snapshot, sampled by host_health_poller so HTTP never shells out.
         self.host_snapshot: dict = {}
         self.host_alerts: list[dict] = []
@@ -869,8 +878,19 @@ START_WAIT_REASONS = {
 
 
 def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
-                          reason: str = "manual"):
+                          reason: str = "manual", recovery_health=None):
     """Translate fail-closed egress errors into an actionable API response."""
+    iid = str(inst["id"])
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        expected = None
+        if recovery_health is not None:
+            if hub.health.get(iid) is not recovery_health:
+                raise engine_retirement.RetirementError("Recovery was superseded.")
+            expected = recovery_health.get("frozen_container_id") or ""
+        return _start_bound_engine_locked(inst, settings, dev_mounts, reason, expected)
+
+
+def _start_bound_engine_locked(inst, settings, dev_mounts, reason, expected):
     try:
         # A modem-backed line must be rebound from the bridge's current ICCID metadata on
         # EVERY start, including health-policy rebuilds. Merely finding the old generated
@@ -885,7 +905,8 @@ def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
         # A restart begins a new healthy stretch; the old one says nothing about the exit
         # this container will end up using.
         hub.ok_since.pop(str(inst.get("id") or ""), None)
-        result = engine.start(inst, settings, dev_mounts=dev_mounts, reason=reason)
+        result = engine.start_locked(inst, settings, dev_mounts=dev_mounts, reason=reason,
+                                     expected_container_id=expected)
         hub.hotplug_pending.pop(str(inst["id"]), None)
         return result
     except (cfg.LineLimitError, cfg.PortAllocationError) as exc:
@@ -901,6 +922,17 @@ def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
             "reason_code": code, "reason": message, "detail": {},
         }
         raise HTTPException(409, {"code": code, "message": message}) from exc
+    except egress.EpdgPlaceholderError as exc:
+        # Carrier-side and permanent: not egress_unavailable, so recovery never probes or
+        # fails over the exit for it (see _auto_recover_instance). No container was created,
+        # so without a frozen health entry the line would read as merely "Stopped"; freeze it
+        # with the reason until a person restarts or edits the line (reset_health clears it).
+        h = hub.health_for(str(inst.get("id") or ""))
+        h["frozen_code"] = egress.EPDG_PLACEHOLDER
+        h["frozen_reason"] = str(exc)
+        h["next_retry_at"] = None
+        log.warning("instance %s: not starting VoWiFi: %s", inst.get("id"), exc)
+        raise HTTPException(422, {"code": egress.EPDG_PLACEHOLDER, "message": str(exc)})
     except egress.EgressError as exc:
         raise HTTPException(503, {"code": "egress_unavailable", "message": str(exc)})
 
@@ -1372,7 +1404,8 @@ async def _auto_start_hotplugged_line(iid: str) -> None:
     try:
         for attempt in range(6):
             await asyncio.sleep(6 if attempt == 0 else 5)
-            if hub.hotplug_epochs.get(iid, 0) != epoch:
+            if (hub.hotplug_epochs.get(iid, 0) != epoch
+                    or hub.health_for(iid).get("frozen_code") == "shutdown_pending"):
                 return
             inst = cfg.get_instance(iid)
             if not inst:
@@ -1613,9 +1646,9 @@ def _auto_promote_card_draft(inst: dict, card_info: dict, cards: list[dict]) -> 
     previous_imeisv = str(inst.get("imeisv") or "")
     svn = (previous_imeisv[-2:] if len(previous_imeisv) == 16
            and previous_imeisv[-2:].isdigit() else _random_svn())
-    sip = cfg.merge_carrier_sip_defaults(
-        mcc, mnc, card_info.get("iccid") or imsi or imei, inst.get("sip"),
-        _carrier_identity(card_info) or _carrier_identity(inst))
+    # Preserve only explicit per-line SIP fields; carrier profile defaults are merged
+    # dynamically at display and render time so profile updates reach auto lines.
+    sip = dict(inst.get("sip") or {})
     # A draft normally arrives already named; only a name generated here needs deduplicating.
     resolved_iccid = str(card_info.get("iccid") or inst.get("iccid") or "")
     generated_name = not str(inst.get("name") or "").strip()
@@ -2294,6 +2327,8 @@ def _outage_detail(st: dict) -> str:
     if code == "epdg_unresolved":
         return evidence("client_dns_unresolved", peer=fqdn,
                         servers=[str(s) for s in (detail.get("nameservers") or [])])
+    if code == "epdg_placeholder":
+        return evidence("server_epdg_placeholder", peer=fqdn)
     if code == "tunnel_child_rekey_timeout":
         return evidence("server_epdg_child_rekey_unanswered", peer=fqdn)
     if code == "tunnel_ike_rekey_timeout":
@@ -2394,6 +2429,56 @@ def _status_poll_delay(instances: list[dict]) -> float:
             if any(state in {"REGISTERING", "TUNNEL_DOWN"} or presented == "starting"
                    for state, presented in active)
             else STATUS_POLL_HEALTHY_SECONDS)
+
+
+def _proxy_context(iid: str):
+    inst = cfg.get_instance(str(iid))
+    if not inst or not inst.get("enabled", True):
+        return None
+    return egress.runtime_probe_context(inst, cfg.get_settings())
+
+
+def _with_proxy_health(inst: dict, st: dict) -> dict:
+    if not proxy_health.enabled(cfg.get_settings()):
+        # Switched off: no probe result exists, so none is shown — not even a stale one.
+        return proxy_health.annotate(st, None)
+    context = _proxy_context(str(inst["id"])) if st.get("state") != "STOPPED" else None
+    return proxy_health.annotate(st, hub.proxy_health.snapshot(context))
+
+
+async def proxy_health_poller():
+    """Probe shared active exits off the status/HTTP paths. Results are advisory only."""
+    while True:
+        try:
+            contexts = {}
+            # The operator turned the probe off (issue #275): send nothing through any exit
+            # and forget earlier verdicts so re-enabling starts from a clean slate.
+            probe_enabled = proxy_health.enabled(cfg.get_settings())
+            if not probe_enabled:
+                hub.exit_probe_passed.clear()
+            instances = cfg.list_instances() if probe_enabled else []
+            for inst in instances:
+                iid = str(inst["id"])
+                if (not inst.get("enabled", True) or inst.get("provisioning_state") == "draft"
+                        or (hub.status_cache.get(iid) or {}).get("state") in (None, "STOPPED")):
+                    continue
+                context = _proxy_context(iid)
+                if context is not None:
+                    contexts.setdefault(hub.proxy_health.key(context), (iid, context))
+            hub.proxy_health.prune(context for _, context in contexts.values())
+            if contexts:
+                before = [hub.proxy_health.snapshot(context) for _, context in contexts.values()]
+                results = await asyncio.gather(*(hub.proxy_health.refresh(
+                    context, lambda iid=iid: _proxy_context(iid))
+                    for iid, context in contexts.values()))
+                for (_, context), result in zip(contexts.values(), results):
+                    if isinstance(result, dict) and result.get("state") == "passed":
+                        _remember_exit_probe_passed(context)
+                if before != [hub.proxy_health.snapshot(context) for _, context in contexts.values()]:
+                    hub.status_wakeup.set()
+        except Exception as exc:
+            log.debug("proxy health collector failed: %s", type(exc).__name__)
+        await asyncio.sleep(5)
 
 
 async def status_poller():
@@ -3113,8 +3198,64 @@ def _judge_exit_failure(iid: str, inst: dict, st: dict, stable_for: float,
     return action
 
 
+# How long a recent registration shields an exit whose DNS/STUN probe goes unanswered
+# (issue #275). Applies only when the probe was merely unanswered (not a SOCKS5/relay
+# error) AND the node has never passed a public UDP probe before — once a node has answered
+# DNS/STUN, a sudden probe failure alongside a failed engine start means the exit went dead,
+# not that it blocks public probes. Kept short (5 min) so even an opaque node that dies is
+# walked away from promptly rather than leaving a line offline for ~40 minutes.
+EXIT_CARRIED_IMS_SECONDS = 300.0
+_EXIT_IDENTITY = ("country", "config_fingerprint", "node", "node_tag")
+
+
+def _remember_exit_carried_ims(inst: dict) -> None:
+    """Note that this line's current exit is carrying a registration right now."""
+    try:
+        context = egress.runtime_probe_context(inst, cfg.get_settings())
+    except Exception as exc:  # noqa: bookkeeping must never break status sampling
+        log.debug("cannot identify exit for line %s: %r", inst.get("id"), exc)
+        return
+    if context and context.get("node") and context.get("country"):
+        hub.exit_carried_ims[context["country"]] = {
+            **{key: context.get(key) for key in _EXIT_IDENTITY}, "at": time.monotonic()}
+
+
+def _exit_recently_carried_ims(context: dict) -> bool:
+    seen = hub.exit_carried_ims.get(str(context.get("country") or "")) or {}
+    return (bool(seen) and all(seen.get(key) == context.get(key) for key in _EXIT_IDENTITY)
+            and time.monotonic() - float(seen.get("at") or 0) <= EXIT_CARRIED_IMS_SECONDS)
+
+
+def _exit_identity(context: dict | None) -> tuple | None:
+    if not context or not context.get("node") or not context.get("country"):
+        return None
+    return tuple(context.get(key) for key in _EXIT_IDENTITY)
+
+
+def _remember_exit_probe_passed(context: dict | None) -> None:
+    """Note that this exit answered public DNS/STUN at least once."""
+    identity = _exit_identity(context)
+    if identity is None:
+        return
+    country, fingerprint = identity[0], identity[1]
+    hub.exit_probe_passed = {
+        entry for entry in hub.exit_probe_passed
+        if entry[0] != country or entry[1] == fingerprint}
+    hub.exit_probe_passed.add(identity)
+
+
+def _exit_passed_udp_probe(context: dict) -> bool:
+    identity = _exit_identity(context)
+    return identity is not None and identity in hub.exit_probe_passed
+
+
 async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
     """Revisit exit attribution when recovery cannot even start a replacement engine."""
+    if not proxy_health.enabled(cfg.get_settings()):
+        # The operator turned the DNS/STUN probe off because it misjudges their exits. No
+        # probe means no evidence against the exit, so nothing here may move it; the normal
+        # retry cadence and the offline notification carry on unchanged.
+        return failover.HOLD
     country = egress.line_country(inst)
     if _peer_line_registered(str(iid), country):
         return failover.HOLD
@@ -3129,12 +3270,16 @@ async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
     if egress.exit_probe_context(current_inst, cfg.get_settings()) != context:
         return failover.HOLD
     if evidence["reachable"]:
+        _remember_exit_probe_passed(context)
         ledger = hub.exit_ledgers.get(str(iid)) or {}
         if (ledger.get("node") == context["node"]
                 and ledger.get("config_revision") == context["config_revision"]
                 and ledger.get("strikes")):
             ledger["strikes"] = 0
             _save_exit_ledgers()
+        return failover.HOLD
+    if (evidence.get("unanswered") and not _exit_passed_udp_probe(context)
+            and _exit_recently_carried_ims(context)):
         return failover.HOLD
     log.warning("line %s failed startup and its current country exit failed the UDP probe; "
                 "re-evaluating automatic exit selection", iid)
@@ -3415,8 +3560,11 @@ async def _poll_instance_status(inst: dict) -> None:
         if recovering_ims:
             hub.health_for(iid)["fail_start"] = None
             st["retry"] = {"count": 0, "max": 0}
-        st = _with_status_activity(
-            iid, st if update or recovering_ims else apply_health(iid, inst, st, runtime.get("container_id")))
+        if not update and not recovering_ims:
+            st = apply_health(iid, inst, st, runtime.get("container_id"))
+        if st.get("state") == "OK":
+            _remember_exit_carried_ims(inst)
+        st = _with_status_activity(iid, _with_proxy_health(inst, st))
         if identity_settling:
             # The first IMS registration is operationally healthy, but it may reveal the
             # authoritative telephone identity only after Asterisk is already online. The
@@ -3447,7 +3595,7 @@ def _cached_line_status(inst: dict) -> dict:
     # nothing about it now. Serving that cache is what left a device reading "no SIM card"
     # after VoWiFi was switched off, until the next poll happened to overwrite it.
     if cached and (inst.get("enabled", True) or cached.get("state") == "STOPPED"):
-        return dict(cached)
+        return _with_status_activity(iid, _with_proxy_health(inst, cached))
     if not inst.get("enabled", True):
         return _with_status_activity(iid, {
             "state": "STOPPED", "label": status_mod.LABELS["STOPPED"],
@@ -3470,6 +3618,9 @@ def _with_status_activity(iid: str, st: dict) -> dict:
     if retrying or st.get("reason_code") == "maintenance_rebuild":
         current = "Rebuilding the VoWiFi line automatically"
         next_action = "The SIM will be read again, then ePDG and IMS will reconnect."
+    elif st.get("frozen") and st.get("reason_code") == "shutdown_pending":
+        current = st.get("reason") or "Engine shutdown is incomplete."
+        next_action = "Inspect the engine and retry the stop once it is ready."
     elif st.get("frozen") and remaining:
         current = "Automatic recovery is waiting"
         next_action = "The VoWiFi line will be rebuilt in {seconds} seconds."
@@ -3574,6 +3725,8 @@ def _recovery_failure_code(exc: Exception) -> str:
         code = str(detail.get("code") or "")
         if engine.valid_lifecycle_reason(code):
             return code
+    if isinstance(exc, engine_retirement.RetirementError):
+        return "shutdown_pending"
     if isinstance(exc, egress.EgressError):
         return "egress_unavailable"
     return "engine_start_failed"
@@ -3591,7 +3744,9 @@ def _esim_recovery_failure_code(exc: Exception) -> str:
     return "profile_recovery_failed"
 
 
-async def _auto_recover_instance(iid: str, inst: dict, delay: int):
+async def _auto_recover_instance(iid: str, inst: dict, delay: int, expected_health=None):
+    if expected_health is not None and hub.health.get(str(iid)) is not expected_health:
+        return
     h = hub.health_for(iid)
     try:
         allowed, blocked_reason = _line_auto_start_allowed(inst)
@@ -3647,12 +3802,16 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
         hub.status_cache[str(iid)] = recovering
         hub.status_sampled_at[str(iid)] = time.monotonic()
         await hub.broadcast({"type": "status", "instance": str(iid), **recovering})
+        if hub.health.get(str(iid)) is not h:
+            return
         await asyncio.to_thread(
             _start_engine_checked, inst, cfg.get_settings(),
             os.environ.get("MDD_DEV_MOUNTS", "") == "1",
             # Records why the health policy gave up on the previous container, so the captured
             # snapshot explains itself without cross-referencing the journal.
-            f"auto-recover:{h.get('frozen_code') or 'unhealthy'}")
+            f"auto-recover:{h.get('frozen_code') or 'unhealthy'}", recovery_health=h)
+        if hub.health.get(str(iid)) is not h:
+            return
         recovered_reason = h.get("frozen_code") or "unhealthy"
         hub.reset_health(iid, None)
         _record_lifecycle(iid, "recovery_succeeded", recovered_reason, card_present=True)
@@ -3664,15 +3823,29 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
         hub.status_sampled_at[str(iid)] = time.monotonic()
         await hub.broadcast({"type": "status", "instance": str(iid), **starting})
     except Exception as exc:
+        if hub.health.get(str(iid)) is not h:
+            return
         h["auto_retrying"] = False
         h["next_retry_at"] = time.monotonic() + delay
         h["frozen_reason"] = str(getattr(exc, "detail", exc))
         code = _recovery_failure_code(exc)
         retry_delay = delay
-        if code == "egress_unavailable":
+        if code == "shutdown_pending":
+            retry_delay = None
+            h.update(frozen_code=code, next_retry_at=None)
+        elif code == egress.EPDG_PLACEHOLDER:
+            # The carrier answered with a placeholder ePDG. Rebuilding on a timer repeats the
+            # same DNS answer, and the exit is not implicated, so neither probe it nor retry:
+            # a person restarting the line (or fixing its ePDG) is the only useful next step.
+            retry_delay = None
+            h["next_retry_at"] = None
+            h["frozen_code"] = code
+            h["frozen_reason"] = str((getattr(exc, "detail", None) or {}).get("message")
+                                     or egress.EPDG_PLACEHOLDER_MESSAGE)
+        elif code == "egress_unavailable":
             try:
                 action = await _judge_failed_start_exit(str(iid), inst)
-                # A user stop/disable while the probe ran owns the current health state.
+                # A user stop/disable while the probe was running owns the recovery state.
                 if hub.health.get(str(iid)) is not h:
                     return
                 if action == failover.BACK_OFF:
@@ -3700,6 +3873,23 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
             imei_source_matches=source_matches)
 
 
+async def _retire_unhealthy(iid, inst, health, reason, container_id):
+    if not container_id or hub.health.get(str(iid)) is not health:
+        return
+    health["frozen_container_id"] = container_id
+    health["retiring"] = True
+    try:
+        await asyncio.to_thread(engine.capture_and_stop, iid, inst, reason, container_id)
+    except Exception as exc:
+        log.warning("line %s shutdown pending: %s", iid, type(exc).__name__)
+        if hub.health.get(str(iid)) is health:
+            health.update(frozen_code="shutdown_pending", next_retry_at=None)
+            health["frozen_reason"] = "Engine shutdown is incomplete; the existing line is retained."
+            _record_lifecycle(iid, "recovery_blocked", "shutdown_pending")
+    finally:
+        health["retiring"] = False
+
+
 def apply_health(iid, inst, st, container_id: str | None = None):
     """Overlay bounded auto-retry state. After max attempts of continuous failure (with the
     SIM still present) the engine is stopped and the status frozen to ERROR + reason, until
@@ -3710,6 +3900,9 @@ def apply_health(iid, inst, st, container_id: str | None = None):
     h = hub.health_for(iid)
     state = st["state"]
     now = time.monotonic()
+
+    if h.get("frozen_code") == "shutdown_pending":
+        return _frozen(h, st, rmax)
 
     if not inst.get("enabled", True):
         hub.reset_health(iid, "line_disabled")
@@ -3733,9 +3926,9 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         # cooldown so a brief carrier rejection never leaves WiFi Calling stopped forever.
         if (h.get("frozen_code") not in {"pin_wrong", "pin_blocked", "pin_required"}
                 and time.monotonic() >= (h.get("next_retry_at") or float("inf"))
-                and not h.get("auto_retrying")):
+                and not h.get("auto_retrying") and not h.get("retiring")):
             h["auto_retrying"] = True
-            asyncio.create_task(_auto_recover_instance(iid, inst, max(60, rint * 4)))
+            asyncio.create_task(_auto_recover_instance(iid, inst, max(60, rint * 4), h))
         return _frozen(h, st, rmax)
     if state == "STOPPED":
         pending = hub.hotplug_pending.get(str(iid))
@@ -3760,6 +3953,18 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         h["retry_count"] = 0
         st["retry"] = {"count": 0, "max": rmax}
         return st
+    if state == "EPDG_UNRESOLVED" and st.get("reason_code") == egress.EPDG_PLACEHOLDER:
+        # DNS answered, but only with a placeholder (loopback/unroutable) ePDG. That answer
+        # is the carrier's, it repeats on every rebuild, and it says nothing about the exit:
+        # stop without a retry timer and without consulting the failover ledger.
+        h["frozen_code"] = egress.EPDG_PLACEHOLDER
+        h["frozen_reason"] = st.get("reason") or status_mod.REASONS[egress.EPDG_PLACEHOLDER]
+        h["next_retry_at"] = None
+        _record_lifecycle(iid, "recovery_cancelled", egress.EPDG_PLACEHOLDER,
+                          retry_count=h.get("retry_count"), card_present=True)
+        asyncio.create_task(_retire_unhealthy(iid, inst, h, f"health-freeze:{egress.EPDG_PLACEHOLDER}", container_id))
+        asyncio.create_task(hub.drop_ami(str(iid)))
+        return _frozen(h, st, rmax)
     if state == "EPDG_UNRESOLVED":
         support = vowifi_support.for_instance(inst)
         if support["source"] == "carrier_table":
@@ -3771,9 +3976,7 @@ def apply_health(iid, inst, st, container_id: str | None = None):
             h["next_retry_at"] = None
             _record_lifecycle(iid, "recovery_cancelled", "carrier_unsupported",
                               retry_count=h.get("retry_count"), card_present=True)
-            asyncio.create_task(asyncio.to_thread(
-                engine.capture_and_stop, iid, inst, "health-freeze:carrier_unsupported",
-                container_id))
+            asyncio.create_task(_retire_unhealthy(iid, inst, h, "health-freeze:carrier_unsupported", container_id))
             asyncio.create_task(hub.drop_ami(str(iid)))
             return _frozen(h, st, rmax)
     if state == "PIN_PROBLEM":
@@ -3829,10 +4032,24 @@ def apply_health(iid, inst, st, container_id: str | None = None):
     # we bound the total time and then give up.
     if h["fail_start"] is None:
         h["fail_start"] = now
+        h.pop("tunnel_loss_generation", None)
+    detail = st.get("detail") or {}
+    if (state == "TUNNEL_DOWN" and detail.get("ike_state") == "DOWN" and container_id
+            and detail.get("ike_terminal_reason") in {"rekey_timeout", "ike_rekey_timeout",
+                                                      "rekey_send_error", "ike_rekey_send_error",
+                                                      "liveness_timeout"}):
+        h["tunnel_loss_generation"] = container_id
     elapsed = now - h["fail_start"]
     count = min(rmax, int(elapsed // rint) + 1)
     h["retry_count"] = count
-    if elapsed >= rmax * rint:
+    budget = rmax * rint
+    if (container_id and h.get("tunnel_loss_generation") == container_id
+            and ((state == "TUNNEL_DOWN" and detail.get("ike_state") == "CONNECTING")
+                 or (st.get("reason_code") == "registering" and detail.get("pcscf")))):
+        # Only a new attach or IMS registration following this engine's observed tunnel
+        # loss earns time. All retries share this same deadline from the original failure.
+        budget += min(45, rmax * rint)
+    if elapsed >= budget:
         h["frozen_code"] = st["reason_code"]
         h["frozen_reason"] = st["reason"]
         # A connected tunnel with an unresponsive IMS/P-CSCF is commonly one bad carrier
@@ -3848,9 +4065,7 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         # Capture before removal, off the event loop: reading the container's logs and asking
         # Asterisk for its registration state both block, and the cooldown leaves ample time
         # before the rebuild. Any failure here still leaves the container for stop() to remove.
-        asyncio.create_task(asyncio.to_thread(
-            engine.capture_and_stop, iid, inst, f"health-freeze:{st['reason_code']}",
-            container_id))
+        asyncio.create_task(_retire_unhealthy(iid, inst, h, f"health-freeze:{st['reason_code']}", container_id))
         # Giving up on a line is a signal that its exit node may be the problem — but only
         # when the line never worked on it. A node that carried a registered line for a long
         # time and then broke is being blamed for something else (a carrier-side problem, or
@@ -3929,6 +4144,7 @@ async def lifespan(app: FastAPI):
     monitor = asyncio.create_task(card_monitor())
     sms_poller = asyncio.create_task(cellular_sms_poller())
     host_poller = asyncio.create_task(host_health_poller())
+    proxy_poller = asyncio.create_task(proxy_health_poller())
     segment_reaper = asyncio.create_task(sms_segment_reaper())
     esim_recovery_poller = asyncio.create_task(esim_cellular_recovery_poller())
     mms_runner = asyncio.create_task(mms_worker())
@@ -3940,6 +4156,7 @@ async def lifespan(app: FastAPI):
     monitor.cancel()
     sms_poller.cancel()
     host_poller.cancel()
+    proxy_poller.cancel()
     segment_reaper.cancel()
     mms_runner.cancel()
     esim_recovery_poller.cancel()
@@ -3953,8 +4170,9 @@ async def lifespan(app: FastAPI):
     # its timeout; awaiting keeps shutdown deterministic instead of leaking the error).
     await asyncio.gather(poller, monitor, sms_poller, host_poller,
                          segment_reaper, mms_runner, esim_recovery_poller, *downloads,
-                         *capability_changes,
+                         proxy_poller, *capability_changes, *_background_tasks,
                          return_exceptions=True)
+    await hub.proxy_health.close()
     await hub.runtime.close()
     for c in hub.ami.values():
         await c.close()
@@ -3963,6 +4181,13 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="MDD Sim Gateway", lifespan=lifespan)
 app.include_router(backup_transfer_router)
+
+
+@app.exception_handler(engine_retirement.RetirementError)
+async def engine_shutdown_pending(request, exc):
+    return JSONResponse({"detail": {"code": "shutdown_pending", "message": str(exc)}},
+                        status_code=409)
+
 
 # Authentication for every API request and WebSocket handshake; see gate.py.
 app.add_middleware(gate.Gate)
@@ -6242,11 +6467,9 @@ async def api_provision(body: dict):
         raise HTTPException(400, f"PIN error: {c.error} ({c.pin_tries} tries left)")
     if not c.imsi:
         raise HTTPException(400, "could not read IMSI (is the PIN correct?)")
-    sip = cfg.merge_carrier_sip_defaults(
-        c.mcc, c.mnc, c.iccid or c.imsi,
-        body.get("sip") or {"listen_addr": "0.0.0.0", "transport": "udp",
-                            "external": []},
-        _carrier_identity(c))
+    # Preserve only caller-supplied SIP overrides; carrier profile defaults are merged
+    # dynamically by render_instance_json() so profile updates reach auto lines.
+    sip = dict(body.get("sip") or {"transport": "udp", "external": []})
     sip.setdefault("webrtc", {"enable": bool(body.get("webrtc", True))})
     # SMSC: manual override wins; otherwise read from the SIM (EF_SMSP, authoritative).
     # It is needed only for mobile-originated SMS, not IKE/IMS registration or voice calls.
@@ -6298,13 +6521,14 @@ async def api_provision(body: dict):
         "msisdn": body.get("msisdn", ""),
         "msisdn_source": "manual" if str(body.get("msisdn") or "").strip() else "",
         "enabled": True, "sip": sip,
-        # APN + ePDG identity (IDr) encoding for the SWu tunnel. apn defaults to 'ims'; idr_mode
-        # defaults to 'fqdn' (real-UE APN-FQDN form). Normalised in config.render_instance_json.
+        # APN + ePDG identity (IDr) encoding for the SWu tunnel. Pass explicit keys through
+        # to upsert_instance so sending idr_mode='auto'/'' (or epdg='') clears an existing
+        # override, while omitting the key preserves any stored value on re-provision.
         "apn": cfg.normalize_apn(body.get("apn", "")),
-        "idr_mode": cfg.normalize_idr_mode(body.get("idr_mode", "")),
-        # CFG request address family. Defaults to 'auto' (discovery ladder + carrier DB, seamless);
-        # 'v6' Telus/EE, 'v4' Vodafone UK, 'dual'. Normalised in config.render_instance_json.
+        **({"idr_mode": body.get("idr_mode", "")} if "idr_mode" in body else {}),
         "cp_mode": cfg.normalize_cp_mode(body.get("cp_mode", "")),
+        **({"epdg": body.get("epdg_address", body.get("epdg", ""))}
+           if "epdg_address" in body or "epdg" in body else {}),
         # Full Asterisk debug writes SIP identities and authentication headers to the container
         # log. Nothing the control plane does needs it: the line number is read from the
         # identity Asterisk announces for its own registrations.
@@ -6334,7 +6558,7 @@ async def api_provision(body: dict):
     inst = cfg.upsert_instance(inst)
     hub._msisdn_tries.pop(str(inst["id"]), None)
     hub.reset_health(inst["id"], "user_requested")
-    # engine.start force-removes any existing container; retire AMI first so a cached
+    # Retire AMI before replacing the container so a cached
     # client can't keep Login'ing the old (or IP-reused) engine with a stale secret.
     await hub.drop_ami(str(inst["id"]))
     await asyncio.to_thread(_start_engine_checked, inst, cfg.get_settings(),
@@ -6697,13 +6921,14 @@ async def _unified_devices() -> list[dict]:
                                                  host_cell.get("radio_enabled",
                                                                host_cell.get("powered"))))
                 registered = registration in {"home", "roaming", "registered"}
-                if not cell_desired and host_cell.get("data_active"):
+                cell_state = str(host_cell.get("state") or "").lower()
+                if not cell_desired and (host_cell.get("data_active") or cell_state == "disconnecting"):
                     cell_actual = "stopping"
                 elif not cell_desired:
                     cell_actual = "off"
                 elif flight_desired:
                     cell_actual, cell_reason = "off", "Flight mode is enabled"
-                elif host_cell.get("state") == "failed":
+                elif cell_state == "failed":
                     cell_actual = "error"
                     cell_reason = (
                         "ModemManager could not start this modem. Check the SIM."
@@ -6711,8 +6936,15 @@ async def _unified_devices() -> list[dict]:
                         "ModemManager could not start this modem. Reconnect it after checking its model and SIM.")
                 elif radio_on and registered and host_cell.get("data_active"):
                     cell_actual = "on"
-                elif radio_on:
+                elif radio_on and cell_state in {"enabling", "connecting"}:
                     cell_actual = "starting"
+                elif radio_on:
+                    cell_actual = "degraded"
+                    cell_reason = (
+                        "Cellular data bearer is not connected"
+                        if registered else
+                        f"Waiting for cellular registration ({registration})"
+                    )
                 else:
                     cell_actual, cell_reason = "error", "Cellular radio is not enabled"
                 visited = carrier_id.visited_network(host_cell.get("operator_code"), host_cell.get("operator"))
@@ -7981,6 +8213,10 @@ def api_put_settings(body: dict):
                 body["live_translation"], previous_settings.get("live_translation"))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    if "vowifi_mtu" in body:
+        mtu = body["vowifi_mtu"]
+        if type(mtu) is not int or not cfg.MIN_VOWIFI_MTU <= mtu <= cfg.MAX_VOWIFI_MTU:
+            raise HTTPException(400, "VoWiFi MTU must be an integer from 1280 to 1500.")
     proxy = body.get("proxy")
     if proxy is not None:
         if not isinstance(proxy, dict) or not isinstance(proxy.get("profiles", {}), dict) \
@@ -8014,6 +8250,8 @@ def api_put_settings(body: dict):
             raise HTTPException(400, "invalid new-device defaults")
         if any(not isinstance(value, bool) for value in defaults.values()):
             raise HTTPException(400, "new-device defaults must be boolean")
+    if "proxy_udp_check" in body and not isinstance(body["proxy_udp_check"], bool):
+        raise HTTPException(400, "proxy UDP check must be true or false")
     if "line_offline_notify_minutes" in body:
         minutes = body.get("line_offline_notify_minutes")
         if isinstance(minutes, bool) or not isinstance(minutes, int) \
@@ -8211,10 +8449,12 @@ async def _test_egress_country(country: str):
                     raise HTTPException(409, "country exit configuration changed during UDP test; test again")
                 host = str(latest.get("proxy_host") or "")
                 port = int(latest.get("proxy_port") or 0)
-                if not host or not port:
+                if host != "127.0.0.1" or not 0 < port <= 65535:
                     raise HTTPException(503, "country exit has no UDP test endpoint")
                 try:
                     latency = await asyncio.to_thread(egress.test_udp_proxy, host, port)
+                except egress.UdpProbeUnanswered as exc:
+                    raise HTTPException(503, {"message": str(exc), "advisory": True}) from exc
                 except egress.EgressError as exc:
                     raise HTTPException(503, str(exc)) from exc
                 confirmed = (egress.status().get("exits") or {}).get(country) or {}
@@ -8249,8 +8489,12 @@ async def api_egress_profile_test(profile_id: str, body: dict | None = None):
         latency = await asyncio.to_thread(egress.test_proxy_profile, profile)
     except egress.EgressError as exc:
         # The parsed view travels with the failure: it is what tells an operator whether the
-        # gateway read their link the same way their other client did.
-        raise HTTPException(503, {"message": str(exc), "parsed": parsed}) from exc
+        # gateway read their link the same way their other client did. "advisory" marks the
+        # weak kind — the node relayed UDP but public DNS/STUN stayed silent, which some
+        # proxies cause while carrying IKE fine (issue #275). Saving the node never depends
+        # on this test either way.
+        raise HTTPException(503, {"message": str(exc), "parsed": parsed,
+                                  "advisory": isinstance(exc, egress.UdpProbeUnanswered)}) from exc
     return {"ok": True, "profile_id": profile_id, "latency_ms": latency, "parsed": parsed}
 
 
@@ -8551,6 +8795,48 @@ async def api_support_bundle():
     return Response(content, media_type="application/zip", headers=headers)
 
 
+# Opt-in recording is administrative; client/engine principals are denied by authz.
+def _trace_line(iid):
+    if not cfg.get_instance(iid):
+        raise HTTPException(404, "Line not found")
+    try:
+        vowifi_trace.directory(iid)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/instances/{iid}/diagnostics/vowifi-trace")
+async def api_vowifi_trace_status(iid: str):
+    _trace_line(iid)
+    return await asyncio.to_thread(vowifi_trace.status, iid)
+
+
+@app.post("/api/instances/{iid}/diagnostics/vowifi-trace")
+async def api_vowifi_trace_start(iid: str, body: dict):
+    _trace_line(iid)
+    if not await asyncio.to_thread(engine.is_running, iid):
+        raise HTTPException(409, "Start VoWiFi before recording")
+    try:
+        return await asyncio.to_thread(vowifi_trace.start, iid, body.get("minutes", 60))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.delete("/api/instances/{iid}/diagnostics/vowifi-trace")
+async def api_vowifi_trace_stop(iid: str):
+    _trace_line(iid)
+    return await asyncio.to_thread(vowifi_trace.stop, iid)
+
+
+@app.post("/api/instances/{iid}/diagnostics/vowifi-trace/markers")
+async def api_vowifi_trace_mark(iid: str, body: dict):
+    _trace_line(iid)
+    try:
+        return await asyncio.to_thread(vowifi_trace.mark, iid, body.get("result"))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 # ----------------------------- instances -----------------------------
 @app.get("/api/instances")
 async def api_instances(request: Request):
@@ -8570,7 +8856,10 @@ async def api_instances(request: Request):
         safe["proxy_country_effective"] = egress.line_country(inst)
         # What the carrier profile turns on when the line leaves a setting unset, so the form can
         # show what is actually in effect. Only the switches: a PANI identity is not for display.
-        carrier = cfg.carrier_sip_defaults(str(inst.get("mcc") or ""), str(inst.get("mnc") or ""))
+        mcc, mnc = inst.get("mcc"), inst.get("mnc")
+        carrier = cfg.carrier_sip_defaults(mcc, mnc, carrier_identity=_carrier_identity(inst))
+        safe["epdg_carrier_default"] = carrier_profiles.epdg_override(mcc, mnc)
+        safe["idr_mode_carrier_default"] = carrier_profiles.idr_mode_for(mcc, mnc) or "apn"
         safe["sip_carrier_defaults"] = {key: carrier[key] for key in
                                         (*cfg.CARRIER_SIP_FLAGS, *cfg.CARRIER_SIP_TEXT)
                                         if key in carrier}
@@ -8671,6 +8960,8 @@ async def api_instance_upsert(body: dict):
                                     dev_mounts=os.environ.get("MDD_DEV_MOUNTS", "") == "1")
             applied = True
             asyncio.create_task(push_status(iid))
+        except engine_retirement.RetirementError:
+            raise
         except Exception as e:  # noqa
             log.warning("apply-on-save restart failed for %s: %r", iid, e)
     elif name_only_change:
@@ -8703,51 +8994,78 @@ async def api_instance_country(iid: str, body: dict):
             "applied": bool(safe.get("applied"))}
 
 
+async def _complete_line_operation(operation):
+    """Finish the accepted lifecycle operation when the HTTP caller disconnects."""
+    task = asyncio.create_task(operation)
+    _background_tasks.add(task)
+
+    def finished(job):
+        _background_tasks.discard(job)
+        if not job.cancelled():
+            job.exception()  # Also consume errors when the original waiter disconnected.
+
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+def _delete_line_storage(iid, delete_history, cards):
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        inst = cfg.get_instance(iid)
+        if not inst:
+            raise HTTPException(404, "no such instance")
+        inserted = any(card.get("present") and (
+            str(card.get("matched") or "") == iid
+            or (inst.get("iccid") and card.get("iccid") == inst["iccid"])) for card in cards)
+        replacements = [item for item in cfg.list_instances()
+                        if str(item.get("id")) != iid and inst.get("iccid")
+                        and str(item.get("iccid") or "") == str(inst["iccid"])]
+        engine._stop_locked(iid)
+        if inserted and inst.get("iccid") and not replacements:
+            cfg.suppress_card_until_removal(inst["iccid"])
+        engine.delete_instance_data(iid)
+        deleted_messages = deleted_calls = 0
+        if delete_history:
+            deleted_messages = store.clear_messages(iid)
+            deleted_calls = store.clear_calls(iid)
+        # Keep the id reserved until its per-line files and history have been retired.
+        store.clear_line_states(iid)
+        store.clear_allowance_data(iid)
+        cfg.delete_instance(iid)
+        return inserted, replacements, deleted_messages, deleted_calls
+
+
 @app.delete("/api/instances/{iid}")
 async def api_instance_delete(iid: str, delete_history: bool = True, confirm_id: str = ""):
-    """Delete one SIM line and its engine data; optionally retain SMS/call history.
-
-    If the card is still inserted, suppress automatic draft creation until it is physically
-    removed. Otherwise the card monitor would recreate the line immediately and make a
-    successful delete look broken.
-    """
+    """Delete one SIM line and its engine data; optionally retain SMS/call history."""
     if str(confirm_id) != str(iid):
         raise HTTPException(400, "confirm_id must exactly match the SIM line id")
-    inst = cfg.get_instance(iid)
-    if not inst:
-        raise HTTPException(404, "no such instance")
-    inserted = any(card_info.get("present") and (
-        str(card_info.get("matched") or "") == str(iid)
-        or (inst.get("iccid") and str(card_info.get("iccid") or "") == str(inst["iccid"])))
-        for card_info in hub.cards_list())
-    # Old migrations could leave two records for the same ICCID. Deleting one must not pause
-    # or strand the surviving line that should take ownership of the still-inserted SIM.
-    replacements = [item for item in cfg.list_instances()
-                    if str(item.get("id")) != str(iid)
-                    and inst.get("iccid")
-                    and str(item.get("iccid") or "") == str(inst.get("iccid"))]
-    if inserted and inst.get("iccid") and not replacements:
-        await asyncio.to_thread(cfg.suppress_card_until_removal, inst["iccid"])
-    hub.manual_stops.add(str(iid))
-    await _stop_instance(str(iid), "line_deleted")
-    hub.status_cache.pop(str(iid), None)
-    hub.status_sampled_at.pop(str(iid), None)
-    hub.health.pop(str(iid), None)
-    hub._msisdn_tries.pop(str(iid), None)
-    cfg.delete_instance(iid)
-    hub.manual_stops.discard(str(iid))
-    await asyncio.to_thread(engine.delete_instance_data, iid)
-    deleted_messages = deleted_calls = 0
-    if delete_history:
-        deleted_messages, deleted_calls = await asyncio.gather(
-            asyncio.to_thread(store.clear_messages, iid),
-            asyncio.to_thread(store.clear_calls, iid))
-    # Line ids are reused by the next created line, so its connectivity timeline always goes
-    # with the line it describes — a new SIM must never inherit another SIM's outages.
-    _line_state_written.pop(str(iid), None)
-    _line_registered_written.pop(str(iid), None)
-    await asyncio.to_thread(store.clear_line_states, iid)
-    await asyncio.to_thread(store.clear_allowance_data, iid)
+    return await _complete_line_operation(_delete_line(str(iid), delete_history))
+
+
+async def _delete_line(iid, delete_history):
+    lock = hub.instance_locks.setdefault(iid, asyncio.Lock())
+    async with lock:
+        if not cfg.get_instance(iid):
+            raise HTTPException(404, "no such instance")
+        _cancel_automatic_start(iid, "line_deleted")
+        pending = dict(hub.health_for(iid), frozen_code="shutdown_pending",
+                       manual_stop_in_progress=True, next_retry_at=None)
+        hub.health[iid] = pending
+        try:
+            inserted, replacements, deleted_messages, deleted_calls = await asyncio.to_thread(
+                _delete_line_storage, iid, delete_history, hub.cards_list())
+        except Exception:
+            pending.update(manual_stop_in_progress=False, frozen_reason="Engine shutdown is incomplete.")
+            hub.status_cache.pop(iid, None)
+            raise
+        hub.manual_stops.discard(iid)
+    hub.status_cache.pop(iid, None)
+    hub.status_sampled_at.pop(iid, None)
+    hub.health.pop(iid, None)
+    hub._msisdn_tries.pop(iid, None)
+    _line_state_written.pop(iid, None)
+    _line_registered_written.pop(iid, None)
+    await hub.drop_ami(iid)
     _refresh_card_matches()
     if inserted and replacements:
         replacement = next((item for item in replacements if item.get("enabled", True)), None)
@@ -8927,13 +9245,15 @@ async def api_clear_pin(iid: str):
     inst = cfg.get_instance(iid)
     if not inst:
         raise HTTPException(404, "no such instance")
-    had = cfg.clear_pin(str(iid))
-    hub.reset_health(str(iid), "pin_cleared")
-    if await asyncio.to_thread(engine.is_running, str(iid)):
-        await asyncio.to_thread(engine.stop, str(iid))
-        await hub.drop_ami(str(iid))
-        asyncio.create_task(push_status(str(iid)))
-    return {"ok": True, "had_pin": had}
+    return await _stop_instance(str(iid), "pin_cleared", clear_pin=True)
+
+
+def _stop_and_clear_pin(iid):
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        if not cfg.get_instance(iid):
+            raise HTTPException(404, "no such instance")
+        engine._stop_locked(iid)
+        return cfg.clear_pin(iid)
 
 
 @app.post("/api/instances/{iid}/stop")
@@ -8941,30 +9261,65 @@ async def api_instance_stop(iid: str):
     return await _stop_instance(iid, "user_requested")
 
 
-async def _stop_instance(iid: str, cancel_reason: str) -> dict:
-    """Stop one engine without pretending every internal stop disabled VoWiFi."""
-    # Cancel frozen cooldown intent before stopping. Otherwise a pending health recovery can
-    # recreate the line after the explicit/manual operation.
-    if cancel_reason == "user_requested":
+async def _stop_instance(iid: str, cancel_reason: str, clear_pin=False) -> dict:
+    iid = str(iid)
+    if hub.health_for(iid).get("manual_stop_in_progress"):
+        raise engine_retirement.RetirementError("A stop is already in progress for this line.")
+    _cancel_automatic_start(iid, cancel_reason)
+    return await _complete_line_operation(_finish_stop(iid, cancel_reason, clear_pin))
+
+
+def _cancel_automatic_start(iid, cancel_reason):
+    if cancel_reason in {"user_requested", "line_deleted"}:
         hub.manual_stops.add(iid)
     hub.hotplug_epochs[iid] = hub.hotplug_epochs.get(iid, 0) + 1
     hub.hotplug_pending.pop(iid, None)
-    lock = hub.instance_locks.setdefault(str(iid), asyncio.Lock())
+
+
+async def _finish_stop(iid, cancel_reason, clear_pin):
+    lock = hub.instance_locks.setdefault(iid, asyncio.Lock())
     async with lock:
-        return await _stop_instance_locked(iid, cancel_reason)
+        return await _stop_instance_locked(iid, cancel_reason, clear_pin)
 
 
-async def _stop_instance_locked(iid: str, cancel_reason: str) -> dict:
+async def _stop_instance_locked(iid, cancel_reason, clear_pin=False):
+    # Supersede scheduled recovery before Docker I/O. Preserve the operator's
+    # stop intent if a partial drain leaves the line running but unhealthy.
+    previous = hub.health_for(iid)
+    pending = dict(previous, frozen_code="shutdown_pending", frozen_reason="Stopping the engine.",
+                   manual_stop_in_progress=True, auto_retrying=False, next_retry_at=None)
+    hub.health[iid] = pending
+    result = {"ok": True}
+    try:
+        if clear_pin:
+            result["had_pin"] = await asyncio.to_thread(_stop_and_clear_pin, iid)
+        else:
+            await asyncio.to_thread(engine.stop, iid)
+    except engine_retirement.RetirementError:
+        if hub.health.get(iid) is pending:
+            pending["manual_stop_in_progress"] = False
+            pending["frozen_reason"] = "Engine shutdown is incomplete."
+            hub.status_cache.pop(iid, None)
+            _record_lifecycle(iid, "recovery_blocked", "shutdown_pending")
+        raise
+    except Exception:
+        if hub.health.get(iid) is pending:
+            hub.health[iid] = previous
+        raise
+    if hub.health.get(iid) is not pending:
+        return result
+    hub.health[iid] = previous
     hub.reset_health(iid, cancel_reason)
-    await asyncio.to_thread(engine.stop, iid)
     # Tear down the AMI client too — otherwise its Manager keeps auto-reconnecting to the
     # now-removed container (and floods a container that later reuses the docker IP).
-    await hub.drop_ami(iid)
     hub.status_cache[str(iid)] = _with_status_activity(str(iid), {
         "state": "STOPPED", "label": status_mod.LABELS["STOPPED"],
         "reason_code": "stopped", "reason": "Stopped.", "detail": {}})
     hub.status_sampled_at[str(iid)] = time.monotonic()
-    return {"ok": True}
+    await hub.drop_ami(iid)
+    if clear_pin:
+        asyncio.create_task(push_status(iid))
+    return result
 
 
 @app.get("/api/instances/{iid}/status")
@@ -8973,6 +9328,25 @@ async def api_instance_status(iid: str, request: Request):
     if not inst:
         raise HTTPException(404, "no such instance")
     return authz.status_for(gate.current(request), _cached_line_status(inst))
+
+
+@app.post("/api/instances/{iid}/proxy-health/check")
+async def api_proxy_health_check(iid: str):
+    inst = cfg.get_instance(str(iid))
+    if not inst:
+        raise HTTPException(404, "no such instance")
+    if not inst.get("enabled", True) or _cached_line_status(inst).get("state") == "STOPPED":
+        raise HTTPException(409, "The VoWiFi line is stopped")
+    if not proxy_health.enabled(cfg.get_settings()):
+        raise HTTPException(409, "The proxy UDP check is turned off in Settings")
+    context = _proxy_context(iid)
+    if context is None:
+        raise HTTPException(409, "This line does not use a proxy")
+    result = await hub.proxy_health.refresh(context, lambda: _proxy_context(iid), force=True)
+    if isinstance(result, dict) and result.get("state") == "passed":
+        _remember_exit_probe_passed(context)
+    hub.status_wakeup.set()
+    return {"proxy_health": hub.proxy_health.snapshot(_proxy_context(iid))}
 
 
 def _availability_window(now: int, recorded_since: int | None,
@@ -12367,22 +12741,45 @@ class _HashedAssets(StaticFiles):
         return response
 
 
+def _webui_file(webui_dir: str, full_path: str) -> str | None:
+    """The regular file under the WebUI build that `full_path` names, or None.
+
+    The request path is decoded before it gets here and may contain "..", a leading "/" or
+    other odd input; whatever it is, only a file that really lies inside the build directory
+    (after resolving symlinks) is ever returned.
+    """
+    if not full_path or "\x00" in full_path:
+        return None
+    try:
+        root = os.path.realpath(webui_dir)
+        candidate = os.path.realpath(os.path.join(root, full_path.lstrip("/\\")))
+    except (OSError, ValueError):
+        return None
+    if not candidate.startswith(root + os.sep):
+        return None
+    try:
+        return candidate if os.path.isfile(candidate) else None
+    except (OSError, ValueError):
+        return None
+
+
+def spa(full_path: str):
+    # Unknown API paths must stay real 404s. Returning index.html here makes clients parse a
+    # missing endpoint as a successful empty feature (and hid the removed stack API).
+    if full_path == "api" or full_path.startswith("api/"):
+        return JSONResponse({"detail": "API endpoint not found"}, status_code=404)
+    candidate = _webui_file(WEBUI_DIR, full_path)
+    if candidate:
+        # Everything else at the root -- the logo, the icons -- is small, rarely changed and
+        # not hashed, so it revalidates like the page itself.
+        return FileResponse(candidate, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+    index = _webui_file(WEBUI_DIR, "index.html")
+    if index:
+        return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+    return JSONResponse({"error": "webui not built"}, status_code=404)
+
+
 if os.path.isdir(WEBUI_DIR):
     app.mount("/assets", _HashedAssets(directory=os.path.join(WEBUI_DIR, "assets")),
               name="assets")
-
-    @app.get("/{full_path:path}")
-    def spa(full_path: str):
-        # Unknown API paths must stay real 404s. Returning index.html here makes clients parse a
-        # missing endpoint as a successful empty feature (and hid the removed stack API).
-        if full_path == "api" or full_path.startswith("api/"):
-            return JSONResponse({"detail": "API endpoint not found"}, status_code=404)
-        candidate = os.path.join(WEBUI_DIR, full_path)
-        if full_path and os.path.isfile(candidate):
-            # Everything else at the root -- the logo, the icons -- is small, rarely changed and
-            # not hashed, so it revalidates like the page itself.
-            return FileResponse(candidate, headers={"Cache-Control": INDEX_CACHE_CONTROL})
-        index = os.path.join(WEBUI_DIR, "index.html")
-        if os.path.isfile(index):
-            return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
-        return JSONResponse({"error": "webui not built"}, status_code=404)
+    app.get("/{full_path:path}")(spa)

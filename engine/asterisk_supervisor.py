@@ -26,6 +26,7 @@ except ImportError:
 
 RUNDIR = Path(os.environ.get("MDD_RUNDIR", "/run/mdd-sim-gateway"))
 LOGDIR = Path("/logs")
+DRAINING = Path("/run/mdd-engine-draining")
 
 
 def read_json(path):
@@ -142,6 +143,8 @@ class Supervisor:
             self.trace = None
             self.event("diagnostics_failed", reason_code="log_write_failed")
         try:
+            if self.stopping or DRAINING.exists():
+                return False
             self.child = subprocess.Popen(["asterisk", "-f"], env=env, pass_fds=(descriptor,) if descriptor is not None else (),
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                           text=True, errors="replace", start_new_session=True)
@@ -184,9 +187,14 @@ class Supervisor:
             self.status("stopping")
             # Caller proves idle; SIGTERM does not reload/free live PJSIP configuration.
             self.child.terminate()
+            if self.stopping or DRAINING.exists():
+                self.child.wait()
+                return
             try:
                 self.child.wait(timeout=5)
             except subprocess.TimeoutExpired:
+                if self.stopping or DRAINING.exists():
+                    return
                 self.child.kill()
                 self.child.wait(timeout=2)
 
@@ -273,10 +281,11 @@ class Supervisor:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, stop)
         try:
-            while not self.stopping:
+            while not self.stopping and not DRAINING.exists():
                 self.tick()
                 time.sleep(1)
         finally:
+            self.stopping = True
             if os.getpid() == 1:
                 # This process is the container init. Terminate the inherited PIN/AMI/SWu
                 # workers too, so Docker stop releases PC/SC within its grace window.

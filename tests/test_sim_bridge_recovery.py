@@ -802,7 +802,7 @@ class NativeSupervisorRecoveryTests(unittest.TestCase):
         app.root.mkdir(parents=True, exist_ok=True)
         return app
 
-    def reconcile(self, app, spawn, modems=None):
+    def reconcile(self, app, spawn, modems=None, through_modemmanager=False):
         from host import mdd_orchestrator as orchestrator
         with patch.object(app, "usb_modems", return_value=modems or [self.MODEM]), \
                 patch.object(app, "driver_slots", return_value=3), \
@@ -813,7 +813,117 @@ class NativeSupervisorRecoveryTests(unittest.TestCase):
                 patch.object(orchestrator, "run", return_value=SimpleNamespace(
                     returncode=0, stdout="", stderr="")), \
                 patch.object(orchestrator.subprocess, "Popen", spawn):
-            return app.reconcile_hardware({}, {})
+            return app.reconcile_hardware({}, {}, through_modemmanager=through_modemmanager)
+
+    def test_mm_renumbering_rebuilds_only_the_matching_bridge(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = self.app(temp)
+            modems = [self.MODEM, {"id": "b", "tty": "/dev/ttyUSB3", "usb_generation": "generation-b"}]
+            original, peer, replacement = (Mock(returncode=0) for _ in range(3))
+            for proc in (original, peer, replacement):
+                proc.poll.return_value = None
+            spawn = Mock(side_effect=[original, peer, replacement])
+            prefix = "/org/freedesktop/ModemManager1/Modem/"
+            with patch.object(app, "modemmanager_modem_for_tty",
+                              side_effect=[prefix + n for n in ("1", "2", "3", "2")]) as lookup, \
+                    patch.object(app, "stop_bridge", wraps=app.stop_bridge) as stop, \
+                    patch.object(app.sim_access_recovery, "reserve_attempt", return_value=True) as reserve:
+                self.reconcile(app, spawn, modems, True)
+                reserve.reset_mock()
+                self.reconcile(app, spawn, modems, True)
+            stop.assert_called_once_with("a")
+            reserve.assert_called_once_with("a")
+            self.assertEqual(lookup.call_count, 4)
+            self.assertTrue(all(call.kwargs["timeout"] == 10 for call in lookup.call_args_list))
+            self.assertEqual(app.bridges, {"a": replacement, "b": peer})
+            peer.terminate.assert_not_called()
+            args = spawn.call_args.args[0]
+            self.assertEqual(args[args.index("--modemmanager") + 1], prefix + "3")
+
+    def test_uncertain_mm_ownership_and_other_usb_generation_leave_live_bridge_alone(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = self.app(temp)
+            proc = Mock()
+            proc.poll.return_value = None
+            spawn = Mock(return_value=proc)
+            owner = "/org/freedesktop/ModemManager1/Modem/1"
+            with patch.object(app, "modemmanager_modem_for_tty", side_effect=[
+                    owner, owner, "", subprocess.TimeoutExpired("mmcli", 10), OSError("offline")]) as lookup:
+                for _ in range(5):
+                    self.reconcile(app, spawn, through_modemmanager=True)
+                self.reconcile(app, spawn, [{**self.MODEM, "usb_generation": "generation-b"}], True)
+            self.assertEqual(lookup.call_count, 5)
+            spawn.assert_called_once()
+            proc.terminate.assert_not_called()
+            self.assertIs(app.bridges["a"], proc)
+
+    def test_mm_renumbering_cannot_bypass_cleanup_failure_or_budget(self):
+        for cleanup_failed in (True, False):
+            with self.subTest(cleanup_failed=cleanup_failed), tempfile.TemporaryDirectory() as temp:
+                app = self.app(temp)
+                proc = Mock(returncode=bridge.SIM_ACCESS_CLEANUP_EXIT if cleanup_failed else 0)
+                proc.poll.return_value = None
+                spawn = Mock(return_value=proc)
+                prefix = "/org/freedesktop/ModemManager1/Modem/"
+                with patch.object(app, "modemmanager_modem_for_tty", side_effect=[prefix + "1", prefix + "2"]):
+                    self.reconcile(app, spawn, through_modemmanager=True)
+                    with patch.object(app.sim_access_recovery, "reserve_attempt", return_value=False) as reserve:
+                        self.reconcile(app, spawn, through_modemmanager=True)
+                spawn.assert_called_once()
+                self.assertNotIn("a", app.bridges)
+                if cleanup_failed:
+                    reserve.assert_not_called()
+                    self.assertFalse(self.app(temp)._bridge_retry_due("a"))
+                else:
+                    reserve.assert_called_once_with("a")
+
+    def test_rebuild_has_its_own_deadline_after_stop_and_optional_uim(self):
+        for reset in (True, False):
+            with self.subTest(reset=reset), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(bridge.time, "time", return_value=1000) as clock:
+                app = self.app(temp)
+                app.hw_state_path.write_text(json.dumps({"assignments": {"a": self.MODEM}}))
+                app.bridge_restart_request_dir.mkdir(parents=True)
+                request = {"request_id": "slow", "device_id": "a", "expected_iccid_sha256": "0" * 64,
+                           "usb_generation": "generation-a", "uim_reset": reset, "cellular_refresh": False}
+                (app.bridge_restart_request_dir / "slow.json").write_text(json.dumps(request))
+                app.bridges["a"] = Mock(returncode=0)
+
+                def cycle(_assignment):
+                    clock.return_value += 50
+                    return True, ""
+
+                with patch.object(app, "_stop_bridge_process", side_effect=lambda _: setattr(clock, "return_value", 1070)), \
+                        patch.object(app, "_uim_power_cycle", side_effect=cycle):
+                    app.process_bridge_restart_requests()
+                start = 1120 if reset else 1070
+                self.assertEqual(app._bridge_restarts["slow"]["rebuild_started_at"], start)
+                clock.return_value = start + 44
+                app = self.app(temp)
+                app.bridges["a"] = Mock(pid=123)
+                app.bridges["a"].poll.return_value = None
+                app.finish_bridge_restart_requests({"a"})
+                self.assertEqual(app._bridge_restarts["slow"]["state"], "spawned")
+                clock.return_value = start + 46
+                app.finish_bridge_restart_requests({"a"})
+                self.assertEqual(app._bridge_restarts["slow"]["state"], "failed")
+                self.assertIn("timed out", app._bridge_restarts["slow"]["error"])
+
+    def test_data_unavailable_is_settled_unless_mm_or_recovery_is_busy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = self.app(temp)
+            with patch.object(app, "service_active", return_value=True), \
+                    patch.object(app, "modemmanager_modem_for_tty", return_value=""), \
+                    patch.object(app, "_current_cellular_recovery") as recovery:
+                for state, phase, expected in (("registered", "", False), ("connecting", "", True),
+                                               ("enabling", "", True), ("registered", "pending", True),
+                                               ("connecting", "failed", False)):
+                    with self.subTest(state=state, phase=phase):
+                        app.cellular_states["a"] = {"state": state, "data_active": False}
+                        recovery.return_value = {"state": phase}
+                        app.publish_device_status({"a": {"cellular_enabled": True}}, {"a": self.MODEM})
+                        device = json.loads(app.device_status_path.read_text())["devices"]["a"]
+                        self.assertEqual(device["transitioning"], expected)
 
     def test_native_spawn_reserves_before_child_creation_and_restart_without_exit_observation(self):
         with tempfile.TemporaryDirectory() as temp:

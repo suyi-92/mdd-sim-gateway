@@ -17,6 +17,8 @@ import { BackupImport, BackupRecord } from './BackupTransfer.jsx'
 import { cellularRegistrationDetail, currentCellularNetwork, networkName, networkLabel,
   cellularNetworkRejectDetail, cellularOperationOutcome, cellularOperationProgress,
   networkAvailability } from '../cellularPresentation.js'
+import VowifiTrace from './VowifiTrace.jsx'
+import ProxyHealth from './ProxyHealth.jsx'
 
 const CAP_STATES = ['off', 'starting', 'on', 'stopping', 'degraded', 'error', 'unsupported']
 const COMMON_TIMEZONES = [
@@ -254,9 +256,12 @@ export function CapabilitySwitch({ device, kind, onChanged, showToast, compact =
   const c = capability(device, kind)
   const field = kind === 'flight' ? 'flight_mode' : `${kind}_enabled`
   const operationTargetsThis = Object.prototype.hasOwnProperty.call(operation.target || {}, field)
-  const pending = !!operationState?.submitting || operationActive
+  const submitting = !!operationState?.submitting || operationActive
+  const pending = submitting || c.actual === 'starting' || c.actual === 'stopping'
   const unavailable = !c.available || c.actual === 'unsupported' || device.compatibilityOnly ||
     device.present === false || (kind === 'cellular' && capability(device, 'flight').desired)
+  const canDisableWhileStarting = !submitting && c.desired && (c.actual === 'starting' || c.actual === 'stopping')
+  const switchDisabled = (pending && !canDisableWhileStarting) || unavailable
   const title = kind === 'cellular' ? t('Cellular data (4G)') : kind === 'flight' ? t('Flight mode') : t('VoWiFi / WiFi Calling')
   const canRetry = kind === 'vowifi' && c.desired && ['off', 'degraded', 'error'].includes(c.actual) && !unavailable
   useEffect(() => {
@@ -317,7 +322,9 @@ export function CapabilitySwitch({ device, kind, onChanged, showToast, compact =
   const displayedState = pendingTarget == null ? c.actual : (pendingTarget ? 'starting' : 'stopping')
   const draft = kind === 'vowifi' && device?.provisioning?.state === 'draft'
   const missing = provisioningMissingText(device, t, language)
-  const registeredCellular = kind === 'cellular' ? cellularRegistrationDetail(device, t, language) : ''
+  const reasonMatch = kind === 'cellular' && String(c.reason || '').match(/^Waiting for cellular registration \((.+)\)$/)
+  const registeredCellular = kind === 'cellular' && (cellularRegistrationDetail(device, t, language)
+    || (reasonMatch && t('Waiting for cellular registration ({registration})', { registration: reasonMatch[1] })))
   const operationActualMatches = operationTargetsThis
     && (!!operation.target[field] ? c.actual === 'on' : c.actual === 'off')
   const operationFeedback = operationState?.readError && operationActive
@@ -335,9 +342,11 @@ export function CapabilitySwitch({ device, kind, onChanged, showToast, compact =
       || capabilityDetail(kind, c, device, t)
   )
   return <div className={`u-capability ${compact ? 'compact' : ''}`}>
-    <div><b>{title}</b><div className="u-cap-detail">{detail}</div></div>
+    <div><b>{title}</b><div className="u-cap-detail">{detail}</div>
+      {kind === 'vowifi' && <ProxyHealth device={device} onChanged={onChanged} showToast={showToast} />}
+    </div>
     <div className="u-cap-actions">{canRetry && <button className="btn btn-ghost" disabled={pending} onClick={() => change(true, true)}>{t('Restart line')}</button>}<Badge state={capabilityBadgeState(device, kind, displayedState)}>{device.present === false ? t('Offline') : null}</Badge><button className={`u-switch ${displayedDesired ? 'on' : ''}`} role="switch" aria-checked={displayedDesired}
-      aria-label={title} disabled={pending || unavailable} onClick={toggle}><span /></button></div>
+      aria-label={title} disabled={switchDisabled} onClick={toggle}><span /></button></div>
   </div>
 }
 
@@ -1121,6 +1130,9 @@ function EyeIcon({ open }) {
   return <svg className="u-eye-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.4 12s3.5-6 9.6-6 9.6 6 9.6 6-3.5 6-9.6 6-9.6-6-9.6-6Z"/><circle cx="12" cy="12" r="2.7"/>{!open && <path d="M4 4 20 20"/>}</svg>
 }
 
+const UDP_PROBE_ADVISORY = 'The node relayed UDP, but public DNS/STUN servers did not answer through it. Some proxies block these while VoWiFi (IKE on UDP 500/4500) still works, so this result is advisory — you can still save and use the node.'
+const routingConfig = settings => JSON.stringify([settings.proxy || {}, settings.proxy_udp_check !== false])
+
 export function EgressPage({ showToast }) {
   const { t, language } = useI18n()
   const [s, setS] = useState(null)
@@ -1140,7 +1152,7 @@ export function EgressPage({ showToast }) {
   const [savedProxy, setSavedProxy] = useState(null)
   const loadLive = () => api.egressStatus().then(value => { setLive(value); setLiveLoading(false) }).catch(() => setLiveLoading(false))
   useEffect(() => {
-    api.settings().then(value => { setS(value); setSavedProxy(JSON.stringify(value.proxy || {})); setSaveState('saved'); setLoadError(false) }).catch(() => { setSaveState('error'); setLoadError(true) })
+    api.settings().then(value => { setS(value); setSavedProxy(routingConfig(value)); setSaveState('saved'); setLoadError(false) }).catch(() => { setSaveState('error'); setLoadError(true) })
     loadLive()
     // The exit node changes on its own when a line fails, so a snapshot taken at mount goes
     // stale with nothing on screen admitting it — the page would still show the node that
@@ -1189,6 +1201,17 @@ export function EgressPage({ showToast }) {
       telegram: current.telegram?.proxy_profile_id === id
         ? { ...current.telegram, proxy_mode: 'direct', proxy_profile_id: '' } : current.telegram }))
   }
+  const probeError = t('UDP test failed. Check the proxy address, credentials, protocol and UDP support.')
+  const testTone = result => !result || result.busy ? '' : result.ok ? 'u-test-ok'
+    : result.advisory ? 'u-test-advisory' : 'u-test-error'
+  const testSummary = result => {
+    if (!result || result.busy) return ''
+    if (result.ok) return result.node && revealSensitive
+      ? t('Exit test passed via {node} · {latency} ms', { node: result.node, latency: result.latency })
+      : `${t('Passed')} · ${result.latency} ms`
+    if (result.advisory) return t('No DNS/STUN answer (advisory)')
+    return revealSensitive && result.error ? `${t('Failed')}: ${result.error}` : probeError
+  }
   const testProfile = async id => {
     setProfileTests(x => ({ ...x, [id]: { busy: true } }))
     try {
@@ -1196,24 +1219,16 @@ export function EgressPage({ showToast }) {
       setProfileTests(x => ({ ...x, [id]: { ok: true, latency: result.latency_ms, parsed: result.parsed } }))
       showToast(t('UDP test passed ({latency} ms)', { latency: result.latency_ms }))
     } catch (error) {
-      // The gateway now explains itself: keep its own words when it has any, and show what
-      // it parsed out of the link so a node that works elsewhere can be compared field by field.
       const detail = error.data?.detail
-      const raw = (typeof detail === 'object' && detail?.message) || error.message
-      const translated = t(raw)
-      const message = translated === raw && !/[.:]/.test(raw)
-        ? t('UDP test failed. Check the proxy address, credentials, protocol and UDP support.')
-        : translated
-      setProfileTests(x => ({ ...x, [id]: { ok: false, error: message, parsed: detail?.parsed } }))
-      showToast(message)
+      const advisory = !!detail?.advisory
+      const message = t(detail?.message || error.message)
+      setProfileTests(x => ({ ...x, [id]: { ok: false, advisory, error: message, parsed: detail?.parsed } }))
+      showToast(advisory ? t(UDP_PROBE_ADVISORY) : probeError)
     }
   }
-  /** How the gateway read a pasted link. The SNI names the operator's own server, so it
-   * follows the sensitive-information switch — a screenshot of a failed test used to carry
-   * it into a public issue. Nothing else here identifies the host. */
   const parsedSummary = parsed => {
     if (!parsed || typeof parsed !== 'object') return ''
-    if (parsed.error) return parsed.error
+    if (parsed.error) return revealSensitive ? parsed.error : ''
     const parts = [parsed.protocol]
     if (parsed.transport) parts.push(parsed.transport)
     if (parsed.tls) parts.push(parsed.reality ? 'reality' : 'tls')
@@ -1227,14 +1242,14 @@ export function EgressPage({ showToast }) {
     if (parsed.engine) parts.push(parsed.engine)
     return parts.filter(Boolean).join(' · ')
   }
-  const proxyDirty = savedProxy !== null && JSON.stringify(s.proxy || {}) !== savedProxy
+  const proxyDirty = savedProxy !== null && routingConfig(s) !== savedProxy
   const persistSettings = async () => {
     setSaving(true)
     setSaveState('saving')
     try {
       const saved = await api.saveSettings(s)
       setS(saved)
-      setSavedProxy(JSON.stringify(saved.proxy || {}))
+      setSavedProxy(routingConfig(saved))
       setSaveState('saved')
       return saved
     } catch (error) {
@@ -1253,29 +1268,29 @@ export function EgressPage({ showToast }) {
       }
       const result = await api.testEgress(country)
       await loadLive()
-      // Name the node that answered: the exit may be running something other than the
-      // selection on screen, and a bare "succeeded" hides which one was measured.
       setExitTests(x => ({ ...x, [country]: { busy: false, ok: true, latency: result.latency_ms, node: result.node || '' } }))
-      showToast(result.node
-        ? t('Exit test passed via {node} · {latency} ms', { node: result.node, latency: result.latency_ms })
-        : t('Exit test passed · {latency} ms', { latency: result.latency_ms }))
+      showToast(t('Exit test passed · {latency} ms', { latency: result.latency_ms }))
     } catch (e) {
-      setExitTests(x => ({ ...x, [country]: { busy: false, ok: false, error: e.message } }))
-      showToast(e.message)
+      const advisory = !!e.data?.detail?.advisory
+      setExitTests(x => ({ ...x, [country]: { busy: false, ok: false, advisory, error: e.message } }))
+      showToast(advisory ? t(UDP_PROBE_ADVISORY) : probeError)
     }
   }
   const addExit = () => { if (!newCountry) return; patchExit(newCountry, { enabled: true, profile_id: '', keywords: countryKeywords(newCountry) }); setNewCountry('') }
   const available = COUNTRY_CODES.filter(code => !proxy.exits?.[code]).sort((a, b) => countryLabel(a, language).localeCompare(countryLabel(b, language)))
-  const save = async () => { try { await persistSettings(); await api.refreshEgress(); showToast(t('Saved')); setTimeout(loadLive, 1000) } catch (e) { showToast(`${t('Error')}: ${e.message}`) } }
+  const save = async () => { try { await persistSettings(); await api.refreshEgress(); showToast(t('Saved')); setTimeout(loadLive, 1000) } catch (e) { showToast(revealSensitive ? e.message : t('Save failed')) } }
   return <div className="u-page">
-    <div className="card u-panel u-routing-policy"><div className="u-card-head"><div><h2>{t('Country proxy routing')}</h2><p>{t('When enabled, VoWiFi uses the proxy assigned to its SIM country and never falls back to the default network if that exit fails.')}</p></div><div className="u-head-actions"><Badge state={proxy.enabled && live ? 'on' : 'off'}>{proxy.enabled ? (liveLoading ? `${t('Loading')}…` : live ? t('Enabled') : t('Status unavailable')) : t('Disabled')}</Badge><label className="u-title-toggle"><span>{t('Enable country proxy exits')}</span><input type="checkbox" className="u-toggle" checked={!!proxy.enabled} onChange={e => patch({ enabled: e.target.checked })} /></label></div></div><p className="u-routing-impact">{proxy.enabled ? t('On: each line uses its country exit. If the proxy or UDP validation fails, only that line’s VoWiFi stops; it will not leak through the host’s default network.') : t('Off: country exits are bypassed and VoWiFi uses the host’s default network. Country assignments and proxy settings are kept for later.')}</p>{Object.values(profiles).some(profile => profile.type === 'existing') && <FormField className="u-routing-existing" label={t('Existing sing-box config')}><input className="mono" value={proxy.existing_singbox_config || ''} onChange={e => patch({ existing_singbox_config: e.target.value })} placeholder="/etc/sing-box/config.json" /></FormField>}</div>
+    <div className="card u-panel u-routing-policy"><div className="u-card-head"><div><h2>{t('Country proxy routing')}</h2><p>{t('When enabled, VoWiFi uses the proxy assigned to its SIM country and never falls back to the default network if that exit fails.')}</p></div><div className="u-head-actions"><Badge state={proxy.enabled && live ? 'on' : 'off'}>{proxy.enabled ? (liveLoading ? `${t('Loading')}…` : live ? t('Enabled') : t('Status unavailable')) : t('Disabled')}</Badge><label className="u-title-toggle"><span>{t('Enable country proxy exits')}</span><input type="checkbox" className="u-toggle" checked={!!proxy.enabled} onChange={e => patch({ enabled: e.target.checked })} /></label></div></div><p className="u-routing-impact">{proxy.enabled ? t('Each line uses its country exit. If the exit fails, VoWiFi stays on that route and cannot fall back to the host network.') : t('Off: country exits are bypassed and VoWiFi uses the host’s default network. Country assignments and proxy settings are kept for later.')}</p>
+      <label className="u-title-toggle u-udp-check-toggle"><span>{t('Background proxy UDP check (DNS/STUN)')}</span><input type="checkbox" className="u-toggle" checked={s.proxy_udp_check !== false} onChange={e => setS(x => ({ ...x, proxy_udp_check: e.target.checked }))} /></label>
+      <p className="u-note">{t(s.proxy_udp_check !== false ? 'On: each line’s exit is checked periodically with public DNS/STUN. A failed check is only a hint and never overrides a registered line.' : 'Automatic DNS/STUN checks are off. You can still test a proxy or country exit manually.')}</p>
+      {Object.values(profiles).some(profile => profile.type === 'existing') && <FormField className="u-routing-existing" label={t('Existing sing-box config')}><input className="mono" value={proxy.existing_singbox_config || ''} onChange={e => patch({ existing_singbox_config: e.target.value })} placeholder="/etc/sing-box/config.json" /></FormField>}</div>
     <div className="u-section-title u-proxy-library-head"><div><h2>{t('Proxy library')}</h2><p>{t('Add reusable subscriptions, individual nodes, or SOCKS5 proxies, then assign them to country exits below.')}</p></div><div className="u-proxy-toolbar"><button className="u-icon-button" type="button" aria-pressed={revealSensitive} onClick={() => setRevealSensitive(x => !x)} title={t(revealSensitive ? 'Hide sensitive information' : 'Show sensitive information')}><EyeIcon open={revealSensitive}/><span>{t('Sensitive information')}</span></button><button className="btn btn-primary" onClick={openAddProfile}>{t('+ Add proxy')}</button></div></div>
     {!Object.keys(profiles).length ? <Empty title={t('No proxies configured')} detail={t('Add a subscription, individual node, or SOCKS5 proxy above.')} /> : <div className="u-proxy-list">{Object.entries(profiles).map(([id, profile]) => {
       const usedBy = Object.entries(proxy.exits || {}).filter(([, ex]) => ex.profile_id === id).map(([country]) => countryLabel(country, language))
       const profileTest = profileTests[id]
       const parsed = parsedSummary(profileTest?.parsed)
       const diagnostic = profileTest?.busy ? t('Testing…') : profileTest
-        ? [profileTest.ok ? `${t('Passed')} · ${profileTest.latency} ms` : `${t('Failed')}: ${profileTest.error}`, parsed].filter(Boolean).join(' · ')
+        ? [testSummary(profileTest), parsed].filter(Boolean).join(' · ')
         : profile.type === 'node' ? t('Reality/XHTTP and common share-link protocols')
           : profile.type === 'socks5' ? 'SOCKS5 · UDP ASSOCIATE' : ''
       return <div className="card u-proxy-row" key={id}>
@@ -1288,8 +1303,8 @@ export function EgressPage({ showToast }) {
         </div>
         <div className="u-proxy-secondary">
           {profile.type === 'subscription' && <><label>{t('Refresh interval')}</label><div className="u-number-suffix"><input type="number" min="1" value={profile.refresh_minutes || 30} onChange={e => patchProfile(id, { refresh_minutes: +e.target.value })} /><span>{t('minutes')}</span></div></>}
-          {profile.type === 'node' && <small className={`u-proxy-diagnostic ${profileTest && !profileTest.busy ? profileTest.ok ? 'u-test-ok' : 'u-test-error' : ''}`} title={diagnostic}>{diagnostic}</small>}
-          {profile.type === 'socks5' && <><label>{t('Port')}</label><input type="number" min="1" max="65535" value={profile.port || 1080} onChange={e => patchProfile(id, { port: +e.target.value })} /><small className={`u-proxy-diagnostic ${profileTest && !profileTest.busy ? profileTest.ok ? 'u-test-ok' : 'u-test-error' : ''}`} title={diagnostic}>{diagnostic}</small></>}
+          {profile.type === 'node' && <small className={`u-proxy-diagnostic ${testTone(profileTest)}`} title={diagnostic}>{diagnostic}</small>}
+          {profile.type === 'socks5' && <><label>{t('Port')}</label><input type="number" min="1" max="65535" value={profile.port || 1080} onChange={e => patchProfile(id, { port: +e.target.value })} /><small className={`u-proxy-diagnostic ${testTone(profileTest)}`} title={diagnostic}>{diagnostic}</small></>}
           {profile.type === 'existing' && <small>{t('Compatibility entry')}</small>}
         </div>
         {profile.type === 'socks5' && <div className="u-proxy-auth"><div><label>{t('Username')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profile.username || ''} onChange={e => patchProfile(id, { username: e.target.value })} /></div><div><label>{t('Password')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="new-password" value={profile.password || ''} onChange={e => patchProfile(id, { password: e.target.value })} /></div></div>}
@@ -1306,11 +1321,15 @@ export function EgressPage({ showToast }) {
       const idle = runtimePublished && ex.enabled !== false && assignmentConfigured && !st?.ready && !st?.error
       const assignmentName = ex.mode === 'direct' ? t('Explicit direct connection') : (selected?.name || t('Not configured'))
       const badgeState = st?.ready ? 'on' : st?.error ? 'error' : 'off'
-      const badgeText = liveLoading ? `${t('Loading')}…` : st?.ready ? t('UDP verified')
+      const badgeText = liveLoading ? `${t('Loading')}…` : st?.ready ? t('Exit ready')
         : st?.error ? t('Not connected') : idle ? t('Saved · idle')
           : !runtimePublished ? t('Status unavailable') : t('Not configured')
       const exitTest = exitTests[country]
-      const runtimeNode = st?.node || t('Idle — starts on demand')
+      const candidates = [...new Set([...(st?.candidates || []), ex.pinned_node].filter(Boolean))]
+      const nodeLabel = name => revealSensitive ? name
+        : candidates.includes(name) ? `•••• #${candidates.indexOf(name) + 1}` : '••••'
+      const runtimeNode = st?.node ? nodeLabel(st.node) : t('Idle — starts on demand')
+      const runtimeError = st?.error && (revealSensitive ? st.error : t('Not connected'))
       return <div className="card u-exit-row" key={country}>
         <div className="u-exit-identity"><h3>{countryLabel(country, language)}</h3><Badge state={badgeState}>{badgeText}</Badge><label className="u-title-toggle"><span>{t('Enabled')}</span><input type="checkbox" className="u-toggle" checked={ex.enabled !== false} onChange={e => patchExit(country, { enabled: e.target.checked })} /></label></div>
         <label className="u-row-field u-exit-proxy-field"><span>{t('Exit proxy')}</span><select value={ex.mode === 'direct' ? '__direct' : ex.profile_id || ''} onChange={e => patchExit(country, e.target.value === '__direct' ? { mode: 'direct', profile_id: '' } : { mode: '', profile_id: e.target.value })}><option value="">{t('Select a proxy…')}</option>{Object.entries(profiles).map(([id, item]) => <option key={id} value={id}>{item.name || t('Unnamed proxy')} · {profileTypeLabel(item)}</option>)}<option value="__direct">{t('Explicit direct connection')}</option></select></label>
@@ -1319,16 +1338,16 @@ export function EgressPage({ showToast }) {
             {/* The pinned name is kept in the list even when the live status is missing, so
                 opening this page before the orchestrator answers cannot silently drop it. */}
             <select className="u-proxy-node-select" value={ex.pinned_node || ''} onChange={e => patchExit(country, { pinned_node: e.target.value })}>
-              <option value="">{st?.node ? t('Automatic — changes only when a line fails ({node})', { node: st.node }) : t('Automatic')}</option>
-              {[...new Set([...(st?.candidates || []), ...(ex.pinned_node ? [ex.pinned_node] : [])])].map(name => <option key={name} value={name}>{name}</option>)}
+              <option value="">{st?.node ? t('Automatic — changes only when a line fails ({node})', { node: runtimeNode }) : t('Automatic')}</option>
+              {candidates.map(name => <option key={name} value={name}>{nodeLabel(name)}</option>)}
             </select></label>
-            {st?.pinned_missing && <p className="u-error u-proxy-node-text"><ProxyNodeName text={t('Pinned node “{node}” is no longer offered by the subscription; automatic selection is in use.', { node: ex.pinned_node })} /></p>}
+            {st?.pinned_missing && <p className="u-error u-proxy-node-text"><ProxyNodeName text={t('Pinned node “{node}” is no longer offered by the subscription; automatic selection is in use.', { node: nodeLabel(ex.pinned_node) })} /></p>}
             {/* Without this the picker shows the chosen node while the exit quietly runs on
                 another one, which reads as "my setting did nothing". */}
             {!!ex.pinned_node && !!st?.node && st.node !== ex.pinned_node && !st?.pinned_missing
               && ((ex.pin_mode || 'lock') === 'lock'
-                ? <p className="u-error u-proxy-node-text"><ProxyNodeName text={t('Not in use: the exit is running on “{node}”. Check whether the locked node is reachable.', { node: st.node })} /></p>
-                : <p className="u-note u-proxy-node-text"><ProxyNodeName text={`${t('The preferred node is not in use; the exit is running on “{node}”. It returns to your preferred node the next time the exit has to change.', { node: st.node })} ${exitChangeReason(st, t, language)}`} /></p>)}
+                ? <p className="u-error u-proxy-node-text"><ProxyNodeName text={t('Not in use: the exit is running on “{node}”. Check whether the locked node is reachable.', { node: runtimeNode })} /></p>
+                : <p className="u-note u-proxy-node-text"><ProxyNodeName text={`${t('The preferred node is not in use; the exit is running on “{node}”. It returns to your preferred node the next time the exit has to change.', { node: runtimeNode })} ${revealSensitive ? exitChangeReason(st, t, language) : ''}`} /></p>)}
             {!!ex.pinned_node && <><label className="u-row-field"><span>{t('If that node stops working')}</span>
               <select value={ex.pin_mode || 'lock'} onChange={e => patchExit(country, { pin_mode: e.target.value })}>
                 <option value="lock">{t('Keep using it — never switch automatically')}</option>
@@ -1336,8 +1355,14 @@ export function EgressPage({ showToast }) {
               </select></label>
               <p className="u-note">{(ex.pin_mode || 'lock') === 'lock'
                 ? t('Locked: the line stays down until you change this. Use it for a controlled comparison.')
-                : t('Preferred: a failing line moves to another node, and returns to this one the next time the exit has to change anyway.')}</p></>}{idle && <p className="u-note">{t('This assignment is saved. No line is using the country exit now; it starts when an enabled line or a UDP test needs it.')}</p>}{st?.error && <p className="u-error">{st.error}</p>}<small className={`u-exit-test-result ${exitTest && !exitTest.busy ? exitTest.ok ? 'u-test-ok' : 'u-test-error' : ''}`} title={exitTest?.error || ''} aria-live="polite">{exitTest?.busy ? t('Testing…') : exitTest ? exitTest.ok ? `${t('Passed')} · ${exitTest.latency} ms` : `${t('Failed')}: ${exitTest.error}` : '\u00a0'}</small></div>
-          : <div className="u-exit-runtime"><span>{t('Saved assignment')}: <b className="u-proxy-node-text"><ProxyNodeName text={assignmentName} /></b></span><span>{t('Runtime node')}: <b className="u-proxy-node-text"><ProxyNodeName text={runtimeNode} /></b></span>{idle && <small title={t('This assignment is saved. No line is using the country exit now; it starts when an enabled line or a UDP test needs it.')}>{t('Saved · idle')}</small>}{st?.error && <small className="u-test-error" title={st.error}>{st.error}</small>}<small className={`u-exit-test-result ${exitTest && !exitTest.busy ? exitTest.ok ? 'u-test-ok' : 'u-test-error' : ''}`} title={exitTest?.error || ''} aria-live="polite">{exitTest?.busy ? t('Testing…') : exitTest ? exitTest.ok ? `${t('Passed')} · ${exitTest.latency} ms` : `${t('Failed')}: ${exitTest.error}` : '\u00a0'}</small></div>}
+                : t('Preferred: a failing line moves to another node, and returns to this one the next time the exit has to change anyway.')}</p></>}{idle && <p className="u-note">{t('This assignment is saved. No line is using the country exit now; it starts when an enabled line or a UDP test needs it.')}</p>}
+            {runtimeError && <p className="u-error">{runtimeError}</p>}
+            <small className={`u-exit-test-result ${testTone(exitTest)}`} title={testSummary(exitTest)} aria-live="polite">{exitTest?.busy ? t('Testing…') : testSummary(exitTest) || '\u00a0'}</small>
+          </div>
+          : <div className="u-exit-runtime"><span>{t('Saved assignment')}: <b className="u-proxy-node-text"><ProxyNodeName text={assignmentName} /></b></span><span>{t('Runtime node')}: <b className="u-proxy-node-text"><ProxyNodeName text={runtimeNode} /></b></span>{idle && <small title={t('This assignment is saved. No line is using the country exit now; it starts when an enabled line or a UDP test needs it.')}>{t('Saved · idle')}</small>}
+            {runtimeError && <small className="u-test-error" title={runtimeError}>{runtimeError}</small>}
+            <small className={`u-exit-test-result ${testTone(exitTest)}`} title={testSummary(exitTest)} aria-live="polite">{exitTest?.busy ? t('Testing…') : testSummary(exitTest) || '\u00a0'}</small>
+          </div>}
         <div className="u-exit-actions"><div className="u-exit-button-row"><button className="btn btn-ghost u-test-action" disabled={exitTest?.busy || saving} onClick={() => testExit(country)}>{t(exitTest?.busy ? 'Testing…' : 'Test UDP')}</button><button className="btn btn-ghost u-remove-action" onClick={() => removeExit(country)}>{t('Remove')}</button></div></div>
       </div>
     })}</div>}
@@ -1355,8 +1380,8 @@ export function EgressPage({ showToast }) {
         <div className="u-proxy-modal-form">
           <FormField label={<>{t('Name')} <span>{t('optional')}</span></>}><input autoFocus value={profileDraft.name} onChange={e => setProfileDraft({ ...profileDraft, name: e.target.value })} placeholder={t(profileDraft.type === 'subscription' ? 'New subscription' : profileDraft.type === 'node' ? 'New node' : 'New SOCKS5 proxy')} /></FormField>
           {profileDraft.type === 'subscription' && <><FormField label={t('Subscription URL')}><input className="mono" type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profileDraft.url} onChange={e => setProfileDraft({ ...profileDraft, url: e.target.value })} placeholder="https://…" /></FormField><FormField label={t('Refresh interval (minutes)')}><input type="number" min="1" value={profileDraft.refresh_minutes} onChange={e => setProfileDraft({ ...profileDraft, refresh_minutes: +e.target.value })} /></FormField></>}
-          {profileDraft.type === 'node' && <FormField label={t('Node share link')}><textarea className="mono" rows="4" value={profileDraft.value} onChange={e => setProfileDraft({ ...profileDraft, value: e.target.value })} placeholder="vless://…" /></FormField>}
-          {profileDraft.type === 'socks5' && <div className="u-form-grid"><div><label>{t('Server')}</label><input className="mono" value={profileDraft.server} onChange={e => setProfileDraft({ ...profileDraft, server: e.target.value })} placeholder="proxy.example.com" /></div><div><label>{t('Port')}</label><input type="number" min="1" max="65535" value={profileDraft.port} onChange={e => setProfileDraft({ ...profileDraft, port: +e.target.value })} /></div><div><label>{t('Username (optional)')}</label><input value={profileDraft.username} onChange={e => setProfileDraft({ ...profileDraft, username: e.target.value })} /></div><div><label>{t('Password (optional)')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="new-password" value={profileDraft.password} onChange={e => setProfileDraft({ ...profileDraft, password: e.target.value })} /></div></div>}
+          {profileDraft.type === 'node' && <FormField label={t('Node share link')}><input className="mono" type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profileDraft.value} onChange={e => setProfileDraft({ ...profileDraft, value: e.target.value })} placeholder="vless://…" /></FormField>}
+          {profileDraft.type === 'socks5' && <div className="u-form-grid"><div><label>{t('Server')}</label><input className="mono" type={revealSensitive ? 'text' : 'password'} value={profileDraft.server} onChange={e => setProfileDraft({ ...profileDraft, server: e.target.value })} placeholder="proxy.example.com" /></div><div><label>{t('Port')}</label><input type="number" min="1" max="65535" value={profileDraft.port} onChange={e => setProfileDraft({ ...profileDraft, port: +e.target.value })} /></div><div><label>{t('Username (optional)')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="off" value={profileDraft.username} onChange={e => setProfileDraft({ ...profileDraft, username: e.target.value })} /></div><div><label>{t('Password (optional)')}</label><input type={revealSensitive ? 'text' : 'password'} autoComplete="new-password" value={profileDraft.password} onChange={e => setProfileDraft({ ...profileDraft, password: e.target.value })} /></div></div>}
         </div>
         <div className="u-modal-actions"><button className="btn btn-ghost" onClick={() => setProfileDraft(null)}>{t('Cancel')}</button><button className="btn btn-primary" disabled={!draftReady} onClick={confirmAddProfile}>{t('Add to proxy library')}</button></div>
       </div>
@@ -1584,7 +1609,12 @@ export function SystemPage({ showToast }) {
   const translationKeyReady = Boolean(liveTranslation.api_key_set || String(liveTranslation.api_key || '').trim())
   const save = async () => {
     if (!maxSimLinesValid) { showToast(t('SIM line limit must be an integer from 1 to 32.')); return }
-    try { const saved = await api.saveSettings(s); setS(saved); showToast(t('Saved')) } catch (e) { showToast(t(e.message)) }
+    const mtu = s.vowifi_mtu ?? 1280
+    if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 1500) {
+      showToast(t('VoWiFi MTU must be an integer from 1280 to 1500.'))
+      return
+    }
+    try { const saved = await api.saveSettings({ ...s, vowifi_mtu: mtu }); setS(saved); showToast(t('Saved')) } catch (e) { showToast(t(e.message)) }
   }
   const action = async name => { try { const result = await api.maintenance(name); showToast(result.ok ? t('Operation completed') : t('Operation completed with errors')); loadStatus() } catch (e) { showToast(e.message) } }
   const hostRestartAvailable = true
@@ -1668,7 +1698,16 @@ export function SystemPage({ showToast }) {
     </div>}
     {tab === 'web' && <div className="u-settings-form"><section className="u-settings-section"><h2>{t('Web access')}</h2><div className="u-settings-options"><label className="u-settings-option"><input type="checkbox" className="u-toggle" checked={!!s.tls?.self_signed} onChange={e => setS({ ...s, tls: { ...s.tls, self_signed: e.target.checked } })} /><span>{t('Use self-signed certificate')}</span></label></div><div className="u-form-grid"><div><label>{t('Bind address')}</label><input value={s.bind || ''} onChange={e => setS({ ...s, bind: e.target.value })} /></div><div><label>{t('HTTPS port')}</label><input type="number" value={s.http_port || 8443} onChange={e => setS({ ...s, http_port: +e.target.value })} /></div><div><label>{t('Domain')}</label><input value={s.tls?.domain || ''} onChange={e => setS({ ...s, tls: { ...s.tls, domain: e.target.value } })} /></div><div><label>{t('Certificate path')}</label><input value={s.tls?.cert_path || ''} onChange={e => setS({ ...s, tls: { ...s.tls, cert_path: e.target.value } })} /></div><div><label>{t('Private key path')}</label><input value={s.tls?.key_path || ''} onChange={e => setS({ ...s, tls: { ...s.tls, key_path: e.target.value } })} /></div></div></section></div>}
     {tab === 'voice' && <div className="u-settings-form">
-      <section className="u-settings-section"><h2>{t('Calls & VoWiFi')}</h2><div className="u-form-grid"><div><label>{t('Ring timeout (seconds)')}</label><input type="number" value={s.ring_timeout ?? 35} onChange={e => setS({ ...s, ring_timeout: +e.target.value })} /></div><div><label>{t('Max retries')}</label><input type="number" value={s.retry?.max ?? 3} onChange={e => setS({ ...s, retry: { ...s.retry, max: +e.target.value } })} /></div><div><label>{t('Seconds per attempt')}</label><input type="number" value={s.retry?.interval ?? 30} onChange={e => setS({ ...s, retry: { ...s.retry, interval: +e.target.value } })} /></div><div><label>{t('Data channel rekey interval (minutes, 0 = not initiated by the gateway)')}</label><input type="number" value={s.rekey?.minutes ?? 30} onChange={e => setS({ ...s, rekey: { ...s.rekey, minutes: +e.target.value } })} /></div><div><label>{t('Control channel rekey interval (minutes, 0 = off)')}</label><input type="number" value={s.rekey?.ike_minutes ?? 150} onChange={e => setS({ ...s, rekey: { ...s.rekey, ike_minutes: +e.target.value } })} /></div></div><p className="u-hint">{t('Some carriers silently expire a VoWiFi session on a fixed clock (observed: ~2h50m). The IKE rekey renews the session before that clock fires; keep it below the shortest carrier interval. 0 disables it.')}</p></section>
+      <section className="u-settings-section"><h2>{t('Calls & VoWiFi')}</h2><div className="u-form-grid"><div><label>{t('Ring timeout (seconds)')}</label><input type="number" value={s.ring_timeout ?? 35} onChange={e => setS({ ...s, ring_timeout: +e.target.value })} /></div><div><label>{t('Max retries')}</label><input type="number" value={s.retry?.max ?? 3} onChange={e => setS({ ...s, retry: { ...s.retry, max: +e.target.value } })} /></div><div><label>{t('Seconds per attempt')}</label><input type="number" value={s.retry?.interval ?? 30} onChange={e => setS({ ...s, retry: { ...s.retry, interval: +e.target.value } })} /></div><div><label>{t('Data channel rekey interval (minutes, 0 = not initiated by the gateway)')}</label><input type="number" value={s.rekey?.minutes ?? 30} onChange={e => setS({ ...s, rekey: { ...s.rekey, minutes: +e.target.value } })} /></div><div><label>{t('Control channel rekey interval (minutes, 0 = off)')}</label><input type="number" value={s.rekey?.ike_minutes ?? 150} onChange={e => setS({ ...s, rekey: { ...s.rekey, ike_minutes: +e.target.value } })} /></div>
+        <div>
+          <label htmlFor="vowifi-mtu">{t('VoWiFi tunnel MTU (bytes)')}</label>
+          <input id="vowifi-mtu" type="number" min="1280" max="1500" step="1"
+            aria-describedby="vowifi-mtu-hint" value={s.vowifi_mtu ?? 1280}
+            onChange={e => setS({ ...s, vowifi_mtu: e.target.value === '' ? '' : Number(e.target.value) })} />
+        </div>
+      </div>
+      <p id="vowifi-mtu-hint" className="u-hint">{t('Default: 1280. Allowed: 1280–1500. A smaller MTU can help when incoming calls fail on a registered line. After saving, restart the VoWiFi lines that should use this value.')}</p>
+      <p className="u-hint">{t('Some carriers silently expire a VoWiFi session on a fixed clock (observed: ~2h50m). The IKE rekey renews the session before that clock fires; keep it below the shortest carrier interval. 0 disables it.')}</p></section>
       <section className="u-settings-section"><h3>{t('AI live subtitles')}</h3><p className="u-hint">{t('Show the other person’s original speech and a live Chinese translation during browser VoWiFi calls.')}</p><div className="u-settings-options"><label className="u-settings-option"><input type="checkbox" className="u-toggle" disabled={!translationKeyReady} checked={!!liveTranslation.enabled} onChange={e => setS({ ...s, live_translation: { ...liveTranslation, enabled: e.target.checked } })} /><span>{t('Enable in-call AI subtitles')}</span></label></div><div className="u-field-stack"><label htmlFor="live-translation-api-key">OpenAI API key</label><input id="live-translation-api-key" type="password" autoComplete="new-password" value={liveTranslation.api_key || ''} placeholder={liveTranslation.api_key_set ? t('Configured — enter a new key to replace it') : 'sk-…'} onChange={e => setS({ ...s, live_translation: { ...liveTranslation, api_key: e.target.value, clear_api_key: false } })} /></div><div className="u-inline u-live-translation-key-status"><span className="u-hint">{t(liveTranslation.api_key_set ? 'API key configured' : 'API key not configured')}</span>{translationKeyReady && <button type="button" className="btn btn-ghost" onClick={() => setS({ ...s, live_translation: { enabled: false, api_key: '', api_key_set: false, clear_api_key: true } })}>{t('Remove API key')}</button>}</div><p className="u-note">{t('Audio is sent directly from this browser to OpenAI only after you turn subtitles on during an active call. The gateway does not save audio or transcripts. OpenAI API charges apply.')}</p></section>
       <section className="u-settings-section"><h3>{t('Voicemail')}</h3><p className="u-hint">{t('Record a message when an incoming call goes unanswered — including when no browser is open. Recordings stay on the gateway and are played from the call log.')}</p><div className="u-settings-options"><label className="u-settings-option"><input type="checkbox" className="u-toggle" checked={!!s.vm_enabled} onChange={e => setS({ ...s, vm_enabled: e.target.checked })} /><span>{t('Enable voicemail (default for new lines)')}</span></label></div><div className="u-form-grid"><div><label>{t('Ring before answering (seconds)')}</label><input type="number" min="5" max="55" value={s.vm_ring_seconds ?? 25} onChange={e => setS({ ...s, vm_ring_seconds: +e.target.value })} /></div><div><label>{t('Maximum message length (seconds)')}</label><input type="number" min="30" max="300" value={s.vm_max_seconds ?? 120} onChange={e => setS({ ...s, vm_max_seconds: +e.target.value })} /></div></div><p className="u-hint">{t('A call you decline on the softphone is never recorded. Changing these restarts the engine of each running line, which reconnects briefly.')}</p></section>
     </div>}
@@ -1820,6 +1859,6 @@ export function DiagnosticsPage(props) {
     {tab === 'health' && props.initialLoading ? <p role="status">{t('Loading')}…</p> : tab === 'health' && props.loadErrors?.devices && !devices.length ? <p className="u-error">{t('Loading failed')}</p> : tab === 'health' && <div className="u-device-grid">{devices.map((d, i) => <div className="card u-panel u-diagnostic-card" key={d.id}><h3>{deviceTitle(d, i, t)}</h3><div className="u-detail"><span>{t('Cellular data (4G)')}</span><Badge state={capability(d, 'cellular').actual} /></div><div className="u-detail"><span>VoWiFi / IMS</span><Badge state={capability(d, 'vowifi').actual} /></div><button className="btn btn-ghost u-diagnostic-action" onClick={() => run(d)}>{t('Run diagnostics')}</button>{results[d.id]?.checks?.map(check => <div className="u-detail" key={check.name}><span>{check.name}</span><b>{check.ok ? '✓' : '✕'} {check.detail}</b></div>)}</div>)}</div>}
     {tab === 'host' && <HostPanel host={host} alerts={hostAlerts} loading={hostLoading} clearing={clearingAlerts} onClear={clearHostAlerts} t={t} />}
     {tab === 'logs' && <Logs {...props} />}
-    {tab === 'bundle' && <div className="card u-panel"><h2>{t('Redacted support bundle')}</h2><p>{t('Contains status, configuration shape and bounded logs. SIM identities, phone numbers, credentials and cryptographic material are removed.')}</p><div className="u-support-actions"><a className="btn btn-primary" href={api.supportBundleUrl}>{t('Download support bundle')}</a><div><b>{t('Found a problem or have a suggestion?')}</b><p>{t('Open a GitHub Issue. For faults, attach the redacted support bundle when appropriate.')}</p><a href={issueUrl} target="_blank" rel="noreferrer">{t('Submit an Issue')} ↗</a></div></div></div>}
+    {tab === 'bundle' && <><VowifiTrace devices={devices} loading={props.initialLoading} loadError={props.loadErrors?.devices} showToast={props.showToast} /><div className="card u-panel"><h2>{t('Redacted support bundle')}</h2><p>{t('Contains status, configuration shape and bounded logs. SIM identities, phone numbers, credentials and cryptographic material are removed.')}</p><div className="u-support-actions"><a className="btn btn-primary" href={api.supportBundleUrl}>{t('Download support bundle')}</a><div><b>{t('Found a problem or have a suggestion?')}</b><p>{t('Open a GitHub Issue. For faults, attach the redacted support bundle when appropriate.')}</p><a href={issueUrl} target="_blank" rel="noreferrer">{t('Submit an Issue')} ↗</a></div></div></div></>}
   </div>
 }

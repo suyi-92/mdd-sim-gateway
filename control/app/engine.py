@@ -27,7 +27,7 @@ import time
 
 import docker
 
-from . import config as cfg, egress, sysinfo
+from . import config as cfg, egress, engine_retirement, sysinfo
 from .egress_contract import ENGINE_LABEL
 
 log = logging.getLogger("mdd.engine")
@@ -140,12 +140,13 @@ _SIP_EVIDENCE = re.compile(
     r"SIP/2\.0 \d{3}"                       # response status line
     r"|^(?:REGISTER|INVITE|MESSAGE|SUBSCRIBE) sip:"   # request line
     r"|No response received"                # the registration timed out with no answer
-    r"|(?:Fatal|Temporal) response '\d+'"   # Asterisk registration rejection with SIP code
-    r"|'\d+' fatal response"                # Asterisk fatal_retry_interval rejection line
+    r"|(?:[Ff]atal|[Tt]emporal) response '\d+'"
+    r"|'\d+' [Ff]atal response"
     r"|\b\d{3} Forbidden fatal response"    # Asterisk forbidden_retry_interval rejection line
     r"|VoLTE re-registration rejected with '\d+'"  # VoLTE re-REGISTER 5xx fallback notice
     r"|transport '[^']+' failed"            # the tunnel died under an established transport
     r"|Status: \w+"                         # Asterisk's own registration verdict
+    r"|Security-Client:"
     r"|Failed to authenticate"
     r"|[Uu]nable to register")
 # A DEBUG line only earns its place when it carries an actual SIP status line.
@@ -164,7 +165,6 @@ SIP_EVIDENCE_LINES = 40
 # mute" in that window and VMware users then have to detach and reattach the whole USB device.
 # Give the old generation a normal TERM window and, once all of its PC/SC sockets are gone, a
 # short reader quiet period before the next generation starts.
-ENGINE_STOP_TIMEOUT_SECONDS = 8
 PCSC_RELEASE_SETTLE_SECONDS = 2.0
 
 DATA_DIR = cfg.DATA_DIR
@@ -298,6 +298,14 @@ def _tail_lines(path: str, limit: int) -> list[str]:
         return []
 
 
+_IKE_RETRY = re.compile(r"\b(?:retransmit|retransmission)\s+\d+/\d+\b", re.IGNORECASE)
+
+
+def ike_retry_count(log_text: str) -> int:
+    """Count numbered transmissions, excluding configuration and failure summaries."""
+    return len(_IKE_RETRY.findall(log_text))
+
+
 def _charon_evidence(base: str) -> dict:
     """Summarise IKE health from the tunnel log.
 
@@ -312,7 +320,7 @@ def _charon_evidence(base: str) -> dict:
             last_state = line.strip()
             break
     return {"available": bool(lines),
-            "retransmits": sum(1 for line in lines if "retransmit" in line),
+            "retransmits": ike_retry_count("\n".join(lines)),
             "timeouts": sum(1 for line in lines if "TIMEOUT" in line),
             "last_state": last_state, "tail": lines[-40:]}
 
@@ -496,32 +504,18 @@ def capture_diagnostics(iid: str, inst: dict, base: str, reason: str):
 
 
 def _retire_container(container, *, settle_pcsc: bool = False) -> bool:
-    """Stop and remove one Engine generation, optionally waiting before USIM reuse.
-
-    Docker's stop call waits for the container namespace to exit, which closes every inherited
-    pcscd socket even when a worker does not have its own signal handler.  A forced removal is
-    retained only as a bounded recovery path when Docker cannot complete the normal stop.  The
-    quiet interval belongs only to replacement: a plain stop has no next reader client to race.
-    """
-    try:
-        container.stop(timeout=ENGINE_STOP_TIMEOUT_SECONDS)
-    except docker.errors.NotFound:
-        return False
-    except Exception as exc:  # noqa - force is the last way to retire a wedged generation
-        log.warning("graceful stop failed for engine container %s: %s; forcing removal",
-                    container.name, exc)
-        container.remove(force=True)
-    else:
-        try:
-            container.remove()
-        except docker.errors.NotFound:
-            pass
+    engine_retirement.retire(container)
     if settle_pcsc:
         time.sleep(PCSC_RELEASE_SETTLE_SECONDS)
     return True
 
 
 def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "rebuild"):
+    with engine_retirement.line_lock(DATA_DIR, inst["id"]):
+        return start_locked(inst, settings, dev_mounts, reason)
+
+
+def start_locked(inst, settings, dev_mounts, reason, expected_container_id=None):
     """(Re)create and start the engine container for an instance."""
     iid = str(inst["id"])
     with _line_lock(iid):
@@ -533,13 +527,14 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
                 raise cfg.LineLimitError("The simultaneous running line limit has been reached")
             _starting[iid] = None
         try:
-            return _start_reserved(inst, settings, dev_mounts, reason)
+            return _start_reserved(inst, settings, dev_mounts, reason, expected_container_id)
         finally:
             with _resource_lock:
                 _starting.pop(iid, None)
 
 
-def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
+def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str,
+                    expected_container_id=None):
     iid = str(inst["id"])
     # Fail closed before creating the container when country routing is enabled. The host-side
     # orchestrator confirms that this carrier's outer ePDG address is routed through the selected
@@ -571,14 +566,16 @@ def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
     # still authenticating and an abrupt kill leaves some USB readers mute.
     try:
         old = client.containers.get(container_name(iid))
+    except docker.errors.NotFound:
+        old = None
+    if old is not None:
         if not _owned(old):
-            raise RuntimeError(f"refusing to replace foreign container {old.name}")
+            raise engine_retirement.RetirementError(f"refusing to replace foreign container {old.name}")
+        if expected_container_id is not None and old.id != expected_container_id:
+            raise engine_retirement.RetirementError("Recovery belongs to an older engine.")
         # Only a replacement destroys evidence; a first start has none to keep.
         capture_diagnostics(iid, inst, base, reason)
         _retire_container(old, settle_pcsc=True)
-    except docker.errors.NotFound:
-        pass
-
     inst = _allocate_start_ports(inst, client)
     ports = inst["ports"]
     cfg.write_instance_json(inst, settings)
@@ -629,7 +626,7 @@ def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
     if dev_mounts:
         eng = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "engine")
         for f in ["pin_keeper.py", "ami_usim.py", "render.py", "notify.py", "swu_ike.py",
-                  "log_capture.py"]:
+                  "log_capture.py", "vowifi_trace.py", "supervise.py"]:
             volumes[os.path.join(eng, f)] = {"bind": f"/usr/local/bin/{f}", "mode": "ro"}
         volumes[os.path.join(eng, "entrypoint.sh")] = {"bind": "/entrypoint.sh", "mode": "ro"}
         volumes[os.path.join(eng, "templates")] = {"bind": "/opt/mdd-sim-gateway/templates", "mode": "ro"}
@@ -663,7 +660,7 @@ def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
         environment={
             "MDD_ID": iid,
             "SWU_LIVENESS_PERIOD": str(inst.get("liveness_period", 0)),
-            "SWU_TUN_MTU": os.environ.get("SWU_TUN_MTU", "1400"),
+            "SWU_TUN_MTU": str(cfg.vowifi_mtu(settings)),
         },
         sysctls={
             "net.ipv6.conf.all.accept_ra": "0",
@@ -682,7 +679,7 @@ def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
             c.reload()
             state = (c.attrs.get("State") or {})
             if not state.get("Running") and state.get("Status") == "created":
-                c.remove(force=True)
+                c.remove()
                 log.warning("removed failed Created engine container %s", c.name)
         except Exception as cleanup_exc:  # noqa
             log.warning("could not clean failed engine container %s: %s", c.name, cleanup_exc)
@@ -692,22 +689,24 @@ def _start_reserved(inst: dict, settings: dict, dev_mounts: bool, reason: str):
 
 
 def stop(iid: str, expected_container_id: str | None = None):
-    with _line_lock(str(iid)):
+    with engine_retirement.line_lock(DATA_DIR, iid):
         return _stop_locked(iid, expected_container_id)
 
 
-def _stop_locked(iid: str, expected_container_id: str | None = None):
-    try:
-        c = _client().containers.get(container_name(iid))
-        if not _owned(c):
-            raise RuntimeError(f"refusing to remove foreign container {c.name}")
-        if expected_container_id and str(c.id) != str(expected_container_id):
-            log.info("not stopping replacement engine %s (expected generation %s, found %s)",
-                     iid, expected_container_id, c.id)
+def _stop_locked(iid, expected_container_id=None):
+    with engine_retirement.docker_shutdown_errors():
+        try:
+            c = _client().containers.get(container_name(iid))
+        except docker.errors.NotFound:
             return False
-        return _retire_container(c)
-    except docker.errors.NotFound:
+    if not _owned(c):
+        raise engine_retirement.RetirementError(f"refusing to remove foreign container {c.name}")
+    if expected_container_id and str(c.id) != str(expected_container_id):
+        log.info("not stopping replacement engine %s (expected generation %s, found %s)",
+                 iid, expected_container_id, c.id)
         return False
+    engine_retirement.retire(c)
+    return True
 
 
 def capture_and_stop(iid: str, inst: dict, reason: str,
@@ -721,19 +720,19 @@ def capture_and_stop(iid: str, inst: dict, reason: str,
 
     Blocking (Docker exec + log read); callers on the event loop must use a worker thread.
     """
-    if expected_container_id:
-        try:
-            current = _client().containers.get(container_name(iid))
-            if not _owned(current):
-                raise RuntimeError(f"refusing to inspect foreign container {current.name}")
-            if str(current.id) != str(expected_container_id):
+    with engine_retirement.line_lock(DATA_DIR, iid):
+        if expected_container_id is not None:
+            try:
+                current = _client().containers.get(container_name(iid))
+                if not _owned(current):
+                    raise engine_retirement.RetirementError(f"refusing to inspect foreign container {current.name}")
+                if str(current.id) != str(expected_container_id):
+                    return False
+            except docker.errors.NotFound:
                 return False
-        except docker.errors.NotFound:
-            return False
-    base, _ = _instance_paths(iid)
-    capture_diagnostics(iid, inst, base, reason)
-    return (stop(iid, expected_container_id=expected_container_id)
-            if expected_container_id else stop(iid))
+        base, _ = _instance_paths(iid)
+        capture_diagnostics(iid, inst, base, reason)
+        return _stop_locked(iid, expected_container_id)
 
 
 def delete_instance_data(iid: str) -> bool:

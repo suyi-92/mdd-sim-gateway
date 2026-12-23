@@ -8,6 +8,7 @@ that make such a bounce legible afterwards, plus the privacy boundary the new lo
 """
 import importlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -199,7 +200,7 @@ class TunnelRebuiltApplyTests(unittest.TestCase):
         node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)
                     and n.name == 'swu_apply_pcscf')
         request = Mock(side_effect=OSError('fixture') if fail else None, return_value='a'*32)
-        namespace = {'swu_log': lambda *_a: None, 'stability_event': lambda *_a, **_k: None}
+        namespace = {'os': os, 'swu_log': lambda *_a: None, 'stability_event': lambda *_a, **_k: None}
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<pcscf>', 'exec'), namespace)
         patcher = patch.dict(sys.modules, {'asterisk_supervisor': SimpleNamespace(request_restart=request)})
         patcher.start(); self.addCleanup(patcher.stop)

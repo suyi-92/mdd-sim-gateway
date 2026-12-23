@@ -29,7 +29,8 @@ from copy import deepcopy
 from urllib.parse import unquote, urlsplit
 
 from . import config as cfg
-from .egress_contract import current_status, socks_endpoint
+from .vowifi_support import epdg_fqdn, unusable_epdg_address
+from .egress_contract import current_status, socks_endpoint, proxy_fingerprint
 
 _HERE = os.path.dirname(__file__)
 _MCC_PATH = os.path.join(_HERE, "mcc_country.json")
@@ -45,6 +46,36 @@ RESELECT_MIN_STABLE_SECONDS = float(os.environ.get("MDD_EXIT_RESELECT_MIN_STABLE
 
 class EgressError(RuntimeError):
     pass
+
+
+# Reason code shared by the start path, the status machine and the WebUI.
+EPDG_PLACEHOLDER = "epdg_placeholder"
+EPDG_PLACEHOLDER_MESSAGE = (
+    "The carrier publishes no public VoWiFi (ePDG) gateway for this SIM: its DNS answers "
+    "with a placeholder address (such as 127.0.0.1). This is a carrier-side limitation, not a "
+    "problem with the country exit. Set the carrier's real ePDG on the line if you know it.")
+EPDG_UNROUTABLE_MESSAGE = (
+    "The ePDG address configured on this line is a loopback or unroutable address and can "
+    "never reach the carrier. Clear it or enter the carrier's real ePDG.")
+
+
+class EpdgPlaceholderError(EgressError):
+    """The ePDG name resolved, but only to addresses no carrier gateway can have.
+
+    A subclass so callers that only know EgressError still fail closed, but distinct so the
+    start path can report the carrier instead of blaming the exit (and never fail over)."""
+    code = EPDG_PLACEHOLDER
+
+    def __init__(self, message: str = EPDG_PLACEHOLDER_MESSAGE):
+        super().__init__(message)
+
+
+class UdpProbeUnanswered(EgressError):
+    """The exit accepted the UDP relay, but no public DNS/STUN target answered through it.
+
+    Weak evidence by nature: some proxies block STUN and port 53 yet carry IKE on UDP
+    500/4500, which these probes never touch (issue #275). Callers present it as advisory.
+    """
 
 
 def udp_probe_targets() -> list[str]:
@@ -146,6 +177,7 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
     offset = 12
     for _ in range(questions):
         offset = skip_name(offset) + 4
+    placeholders = []
     for _ in range(answers):
         offset = skip_name(offset)
         if offset + 10 > len(message):
@@ -155,8 +187,14 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
         offset += 10
         value = message[offset:offset + length]
         if record_type == 1 and record_class == 1 and length == 4:
-            return socket.inet_ntoa(value)
+            address = socket.inet_ntoa(value)
+            if not unusable_epdg_address(address):
+                return address
+            placeholders.append(address)
         offset += length
+    if placeholders:
+        # The zone exists and answered, but only with a dummy (3HK publishes 127.0.0.1).
+        raise EpdgPlaceholderError()
     raise EgressError("ePDG DNS response had no IPv4 address")
 
 
@@ -221,7 +259,11 @@ def _udp_probe_once(host: str, port: int, probe: tuple, timeout: float,
         with socket.socket(family, socket.SOCK_DGRAM) as udp:
             udp.settimeout(timeout)
             udp.sendto(packet, (relay_host, relay_port))
-            response, _ = udp.recvfrom(4096)
+            try:
+                response, _ = udp.recvfrom(4096)
+            except socket.timeout as exc:
+                # The SOCKS handshake and relay both worked; only this target stayed silent.
+                raise UdpProbeUnanswered("timed out") from exc
         if len(response) < 10 or response[0:3] != b"\x00\x00\x00":
             raise EgressError("SOCKS5 proxy returned an invalid UDP response")
         # Skip the variable SOCKS destination header before reading the answer itself.
@@ -251,14 +293,28 @@ def resolve_ipv4_via_socks(proxy_url: str, name: str, timeout: float = 8.0) -> s
     username = unquote(parsed.username or "")
     password = unquote(parsed.password or "")
     failures = []
+    placeholder = None
     for resolver in udp_probe_targets():
         try:
             return str(_udp_probe_once(parsed.hostname, parsed.port,
                                       ("resolve", resolver, 53, name), timeout,
                                       username, password))
+        except EpdgPlaceholderError as exc:
+            # A real answer, not a transport failure. Ask the remaining resolvers anyway (an
+            # exit could rewrite one of them), but never return the placeholder itself.
+            placeholder = exc
         except (EgressError, OSError, ValueError, struct.error) as exc:
             failures.append(str(exc))
+    if placeholder is not None:
+        raise placeholder
     raise EgressError("ePDG DNS resolution failed through country exit: " + "; ".join(failures))
+
+
+def require_usable_epdg_literal(address: str) -> str:
+    """A user-entered ePDG IP literal is honoured unless it can never be a carrier gateway."""
+    if unusable_epdg_address(address):
+        raise EpdgPlaceholderError(EPDG_UNROUTABLE_MESSAGE)
+    return address
 
 
 def test_udp_proxy(host: str, port: int, timeout: float = 24.0,
@@ -286,13 +342,17 @@ def test_udp_proxy(host: str, port: int, timeout: float = 24.0,
     attempts = 2
     per_probe = max(2.0, timeout / (len(plan) * attempts))
     failures: dict[tuple, tuple[str, int]] = {}
+    unanswered = True
     for attempt in range(attempts):
         for probe in plan:
             try:
                 return _udp_probe_once(host, port, probe, per_probe, username, password)
             except (EgressError, OSError, ValueError, struct.error) as exc:
+                if not isinstance(exc, UdpProbeUnanswered):
+                    unanswered = False
                 previous = failures.get(probe)
-                failures[probe] = (str(exc), (previous[1] if previous else 0) + 1)
+                message = previous[0] if previous and isinstance(exc, UdpProbeUnanswered) else str(exc)
+                failures[probe] = (message, (previous[1] if previous else 0) + 1)
         if attempt + 1 < attempts:
             time.sleep(.4)
     detail = []
@@ -300,7 +360,8 @@ def test_udp_proxy(host: str, port: int, timeout: float = 24.0,
         error, count = failures[probe]
         suffix = f" ({count} attempts)" if count > 1 else ""
         detail.append(f"{probe[0]}/{probe[1]}: {error}{suffix}")
-    raise EgressError("UDP test failed — " + "; ".join(detail))
+    error = UdpProbeUnanswered if unanswered else EgressError
+    raise error("UDP test failed — " + "; ".join(detail))
 
 
 def _free_loopback_port() -> int:
@@ -548,7 +609,7 @@ def test_proxy_profile(profile: dict, timeout: float = 24.0) -> int:
                 _stop_process(xray_process)
                 details = [text for text in (_process_detail(xray_process),
                                              _process_detail(sing_process)) if text]
-                raise EgressError(
+                raise type(exc)(
                     f"{exc}" + (f" — {' ;; '.join(details)}" if details else "")) from exc
         finally:
             _stop_process(sing_process)
@@ -603,15 +664,17 @@ def line_country(inst: dict) -> str:
 
 
 def epdg_for(inst: dict) -> str:
-    if inst.get("epdg"):
-        return str(inst["epdg"]).strip()
+    explicit = cfg.epdg_address(inst)
+    if explicit:
+        return explicit
     mcc = str(inst.get("mcc") or "").strip()
-    mnc = str(inst.get("mnc") or "").strip()
+    mnc_value = inst.get("mnc")
+    mnc = str(mnc_value).zfill(2) if type(mnc_value) is int else str(mnc_value or "").strip()
     # MNC 00/000 is valid (for example 454-00); missing and all-zero are not synonyms.
     if (not re.fullmatch(r"[0-9]{3}", mcc) or mcc == "000"
             or not re.fullmatch(r"[0-9]{2,3}", mnc)):
         return ""
-    return f"epdg.epc.mnc{mnc.zfill(3)}.mcc{mcc}.pub.3gppnetwork.org"
+    return epdg_fqdn(mcc, mnc)
 
 
 def country_exit_revision(proxy: dict, country: str) -> str:
@@ -637,7 +700,8 @@ def confirmed_line_route(inst: dict, settings: dict | None = None) -> dict | Non
         return None
     try:
         addresses = route.get("addresses") or []
-        if not addresses or not all(ipaddress.IPv4Address(str(ip)).is_global for ip in addresses):
+        if not addresses or not all(ipaddress.IPv4Address(str(ip)).is_global
+                                    and not unusable_epdg_address(ip) for ip in addresses):
             return None
     except ipaddress.AddressValueError:
         return None
@@ -755,52 +819,58 @@ def _ensure_socks_exit(country, proxy, timeout):
     raise EgressError(f"{country.upper()} exit unavailable: {reason}")
 
 
-def exit_probe_context(inst: dict, settings: dict) -> dict | None:
-    """Bind a probe to the current automatic country exit and saved assignment.
+def runtime_probe_context(inst: dict, settings: dict) -> dict | None:
+    """Monitor manual and single-node exits too. An unverified exit has no endpoint."""
+    return _probe_context(inst, settings, automatic=False)
 
-    Both native TUN exits and container exits have a SOCKS diagnostic listener. The
-    native listener must stay on loopback and its applied revision must match settings;
-    an old listener or carrier DNS failure alone is never evidence against a new node.
-    """
+
+def exit_probe_context(inst: dict, settings: dict) -> dict | None:
+    """Only an automatic selector with alternatives is eligible for reselection."""
+    return _probe_context(inst, settings, automatic=True)
+
+
+def _probe_context(inst: dict, settings: dict, *, automatic: bool) -> dict | None:
     proxy = settings.get("proxy") or {}
     country = line_country(inst)
-    if not proxy.get("enabled") or not country:
-        return None
-    state = status()
-    selected = (state.get("exits") or {}).get(country) or {}
     configured = (proxy.get("exits") or {}).get(country) or {}
-    if (not configured.get("enabled") or selected.get("ready") is not True
-            or selected.get("mode") != "subscription"
-            or selected.get("selection") == "manual" or not selected.get("node")
-            or len(selected.get("candidates") or []) < 2
-            or selected["node"] not in selected["candidates"]):
+    if (not country or not proxy.get("enabled") or not configured.get("enabled")
+            or configured.get("mode") == "direct"):
         return None
     selected_transport = transport()
-    assignment_revision = country_exit_revision(proxy, country)
+    fingerprint = proxy_fingerprint(proxy)
+    context = {"country": country, "config_fingerprint": fingerprint, "transport": selected_transport}
+    unknown = None if automatic else context
+    state = status()
+    selected = (state.get("exits") or {}).get(country) or {}
+    if selected.get("ready") is not True or selected.get("mode") == "direct":
+        return unknown
+    if selected.get("mode") == "subscription" and not selected.get("node"):
+        return unknown
+    if automatic and (selected.get("mode") != "subscription"
+                      or selected.get("selection") == "manual"
+                      or len(selected.get("candidates") or []) < 2
+                      or selected["node"] not in selected["candidates"]):
+        return None
     if selected_transport == "socks5":
-        if (not current_status(state, proxy, time.time())
-                or selected.get("transport") != "socks5"):
-            return None
+        if not current_status(state, proxy, time.time()) or selected.get("transport") != "socks5":
+            return unknown
     else:
         stamp = state.get("updated_at")
-        # Native reconciliation can spend time resolving several ePDGs. Allow its normal
-        # bounded polling window, while rejecting missing, future or stale snapshots.
-        if (state.get("enabled") is not True or type(stamp) not in (int, float)
-                or not -5 <= time.time() - stamp <= 60
-                or selected.get("config_revision") != assignment_revision
+        if (state.get("enabled") is not True or state.get("config_fingerprint") != fingerprint
+                or type(stamp) not in (int, float) or not -5 <= time.time() - stamp <= 60
+                or selected.get("config_revision") != country_exit_revision(proxy, country)
                 or selected.get("proxy_host") != "127.0.0.1"):
-            return None
+            return unknown
     try:
         socks_endpoint(selected)
     except ValueError:
-        return None
-    return {"country": country, "transport": selected_transport,
-            "config_revision": country_connection_revision(proxy, country),
-            "assignment_revision": assignment_revision,
-            "config_fingerprint": state.get("config_fingerprint", ""),
-            "candidates": list(selected["candidates"]),
-            **{key: selected.get(key) for key in
-               ("node", "node_tag", "proxy_host", "proxy_port")}}
+        return unknown
+    if automatic:
+        context.update(config_revision=country_connection_revision(proxy, country),
+                       assignment_revision=country_exit_revision(proxy, country),
+                       candidates=list(selected["candidates"]))
+    return {**context, **{key: selected.get(key) for key in
+                         ("node", "node_tag", "proxy_host", "proxy_port")}}
 
 
 def probe_current_exit(inst: dict, settings: dict) -> dict | None:
@@ -812,14 +882,20 @@ def probe_current_exit(inst: dict, settings: dict) -> dict | None:
     context = exit_probe_context(inst, settings)
     if context is None:
         return None
+    unanswered = False
     try:
         test_udp_proxy(context["proxy_host"], context["proxy_port"], timeout=8.0)
         reachable = True
+    except UdpProbeUnanswered:
+        reachable = False
+        unanswered = True
     except EgressError:
         reachable = False
+    # Probing blocks while the selector/configuration may change. Evidence from the old
+    # node must not be charged to its replacement, even when both use the same listener.
     if exit_probe_context(inst, cfg.get_settings()) != context:
         return None
-    return {"context": context, "reachable": reachable}
+    return {"context": context, "reachable": reachable, "unanswered": unanswered}
 
 
 def request_reselect(inst: dict, reason: str, stable_for: float = 0.0,
@@ -956,10 +1032,10 @@ def ensure_line(inst: dict, settings: dict, timeout: float = 18.0) -> dict:
                     address = ipaddress.IPv4Address(str(value))
                 except ipaddress.AddressValueError:
                     continue
-                if address.is_global:
+                if address.is_global and not unusable_epdg_address(address):
                     public.append(str(address))
             if public:
-                return last
+                return {**last, "addresses": public}
             # A service restart may leave one ready snapshot containing the Fake-IP that caused
             # the previous failure. Wait for the host reconciler to publish its proxy-DoH answer
             # instead of creating an Engine that can only repeat the same broken lookup.
@@ -968,5 +1044,9 @@ def ensure_line(inst: dict, settings: dict, timeout: float = 18.0) -> dict:
         if last.get("terminal"):
             break
         time.sleep(0.4)
+    if last.get("error_code") == EPDG_PLACEHOLDER:
+        # The host resolved the ePDG to placeholders only and refused to route them. The
+        # exit is fine; the carrier has no public ePDG.
+        raise EpdgPlaceholderError()
     reason = last.get("error") or "country egress route was not ready before engine startup"
     raise EgressError(f"{country.upper()} exit unavailable: {reason}")

@@ -47,7 +47,7 @@ class PeerReauthTests(unittest.TestCase):
     def test_pcscf_change_only_queues_and_does_not_render_or_reload(self):
         node = next(n for n in ast.walk(ast.parse(SOURCE.read_text()))
                     if isinstance(n, ast.FunctionDef) and n.name == "swu_apply_pcscf")
-        ns = {"stability_event": Mock(), "swu_log": Mock()}
+        ns = {"os": os, "stability_event": Mock(), "swu_log": Mock()}
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
         with patch.dict(sys.modules, asterisk_supervisor=supervisor), \
                 patch.object(supervisor, "request_restart", return_value="a" * 32) as request, \

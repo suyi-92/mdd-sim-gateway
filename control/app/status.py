@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import socket
 
-from . import engine, egress
+from . import egress, engine
+from .vowifi_support import unusable_epdg_address
 
 LABELS = {
     "STOPPED": "Stopped",
@@ -22,7 +23,7 @@ LABELS = {
     "EPDG_UNRESOLVED": "Cannot resolve ePDG",
     "TUNNEL_DOWN": "Establishing VoWiFi tunnel",
     "REGISTERING": "Registering to IMS",
-    "OK": "Working",
+    "OK": "IMS registered",
     "ERROR": "Failed",
 }
 
@@ -35,6 +36,9 @@ REASONS = {
     "pin_blocked": "SIM PIN is blocked — PUK required.",
     "epdg_unresolved": "Can't resolve the carrier's VoWiFi (ePDG) address — the carrier may "
                        "not support Wi-Fi Calling, or check DNS / internet connectivity.",
+    # DNS answered, but only with a dummy such as 127.0.0.1 (3HK, issue #277). Never shown as
+    # "ePDG did not answer": the exit is not involved and retrying cannot change the answer.
+    "epdg_placeholder": egress.EPDG_PLACEHOLDER_MESSAGE,
     "tunnel_network": "Can't establish the VoWiFi tunnel — network problem (no response from "
                       "the carrier's ePDG).",
     "tunnel_child_rekey_timeout": "The carrier ePDG did not answer the CHILD_SA rekey; "
@@ -59,7 +63,7 @@ REASONS = {
     "reg_rejected": "Can't register to the carrier's IMS (authentication or provisioning issue).",
     "reg_unanswered": "The carrier's IMS stopped answering registration — usually a stale "
                       "IPsec session; rebuilding the tunnel clears it.",
-    "ok": "Working — connected to the carrier over Wi-Fi.",
+    "ok": "IMS registration is active.",
 }
 
 
@@ -73,12 +77,20 @@ def registration_unanswered(log_tail: str) -> bool:
     return registration_failure_evidence(log_tail)["kind"] == "unanswered"
 
 
-def resolve_epdg(fqdn: str) -> bool:
+def resolve_epdg(fqdn: str) -> set[str]:
     try:
-        socket.getaddrinfo(fqdn, None)
-        return True
-    except Exception:
-        return False
+        return {info[4][0] for info in socket.getaddrinfo(fqdn, None)}
+    except (OSError, UnicodeError):
+        return set()
+
+
+def epdg_answer(fqdn: str) -> str:
+    addresses = resolve_epdg(fqdn)
+    if not addresses:
+        return "unresolved"
+    if all(unusable_epdg_address(address) for address in addresses):
+        return "placeholder"
+    return "ok"
 
 
 def nameservers() -> list[str]:
@@ -91,15 +103,22 @@ def nameservers() -> list[str]:
         return []
 
 
-def classify_ike(iid: str) -> tuple[str, str]:
+def classify_ike(iid: str, swu: dict | None = None) -> tuple[str, str]:
     """Inspect recent charon (IKE) log to classify why the tunnel isn't up."""
     log = engine.charon_log(iid, 400)
     usim = engine.usim_status(iid)
-    swu = engine.read_run_json(iid, "swu_status.json") or {}
+    if swu is None:
+        swu = engine.read_run_json(iid, "swu_status.json") or {}
     low = log.lower()
     # swu_ike publishes the exact terminal action before its supervisor re-establishes the
     # tunnel. Prefer that machine-readable evidence over generic words in the log tail.
     terminal = str(swu.get("reason_code") or "")
+    if terminal == "epdg_placeholder":
+        # swu_ike refused to send IKE to a loopback/unroutable ePDG (direct mode, where the
+        # engine resolves the name itself). Must win over the generic "timeout" wording.
+        return "epdg_placeholder", REASONS["epdg_placeholder"]
+    if terminal == "liveness_timeout":
+        return "tunnel_network", REASONS["tunnel_network"]
     if terminal == "rekey_timeout":
         return "tunnel_child_rekey_timeout", REASONS["tunnel_child_rekey_timeout"]
     if terminal == "ike_rekey_timeout":
@@ -129,7 +148,7 @@ def classify_ike(iid: str) -> tuple[str, str]:
             "no proposal" in low:
         return "tunnel_proposal", REASONS["tunnel_proposal"]
     # No response / retransmits -> network
-    if "retransmit" in low or "giving up" in low or "no route" in low or \
+    if "retransmission" in low or "retransmit" in low or "giving up" in low or "no route" in low or \
             "destination unreachable" in low or "timeout" in low:
         return "tunnel_network", REASONS["tunnel_network"]
     # Not enough info yet -> still setting up
@@ -138,8 +157,7 @@ def classify_ike(iid: str) -> tuple[str, str]:
 
 async def compute(inst: dict, ami_client=None, runtime: dict | None = None) -> dict:
     iid = str(inst["id"])
-    mcc, mnc = inst["mcc"], str(inst["mnc"]).zfill(3)
-    epdg = inst.get("epdg") or f"epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org"
+    epdg = egress.epdg_for(inst)
 
     detail = {"msisdn": inst.get("msisdn") or None, "smsc": inst.get("smsc") or None,
               "iccid": inst.get("iccid") or None, "epdg_fqdn": epdg}
@@ -182,12 +200,21 @@ async def compute(inst: dict, ami_client=None, runtime: dict | None = None) -> d
         # Proxy-routed Engines have a real address pinned by the host. Host DNS cannot
         # override that applied route and mislabel an unanswered IKE handshake as DNS failure.
         route = await asyncio.to_thread(egress.confirmed_line_route, inst)
-        if not route and not await asyncio.to_thread(resolve_epdg, epdg):
+        answer = "ok" if route else await asyncio.to_thread(epdg_answer, epdg)
+        if answer == "unresolved":
             # Which resolvers refused the name is the difference between "DNS was down"
             # and knowing whose DNS was down.
             detail["nameservers"] = nameservers()
             return out("EPDG_UNRESOLVED", "epdg_unresolved")
-        code, _ = await asyncio.to_thread(classify_ike, iid)
+        if answer == "placeholder":
+            detail["nameservers"] = nameservers()
+            return out("EPDG_UNRESOLVED", "epdg_placeholder")
+        swu = await asyncio.to_thread(engine.read_run_json, iid, "swu_status.json") or {}
+        detail["ike_state"] = swu.get("state")
+        detail["ike_terminal_reason"] = swu.get("reason_code")
+        code, _ = await asyncio.to_thread(classify_ike, iid, swu)
+        if code == "epdg_placeholder":
+            return out("EPDG_UNRESOLVED", code)
         r = out("TUNNEL_DOWN", code)
         detail["ike_reason"] = code
         return r

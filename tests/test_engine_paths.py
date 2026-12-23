@@ -270,7 +270,7 @@ class EnginePathTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "already in use"):
                 engine._start_reserved(inst, {}, False, "test")
 
-        self.assertEqual(removed, [True])
+        self.assertEqual(removed, [False])
 
     def test_rebuild_gracefully_stops_before_removal_and_pcsc_reuse(self):
         engine = self.engine_module()
@@ -280,12 +280,6 @@ class EnginePathTests(unittest.TestCase):
             id = "old-id"
             name = "mdd-sim-gateway-engine-sim1"
             attrs = {"Config": {"Labels": {engine.MANAGED_LABEL: "true"}}}
-
-            def stop(self, timeout):
-                order.append(("stop", timeout))
-
-            def remove(self, force=False):
-                order.append(("remove", force))
 
         class _NewContainer:
             id = "new-id"
@@ -312,6 +306,8 @@ class EnginePathTests(unittest.TestCase):
                 patch.object(engine, "_host_pcsclite_library",
                              return_value="/usr/lib/libpcsclite.so.1"), \
                 patch.object(engine, "capture_diagnostics"), \
+                patch.object(engine.engine_retirement, "retire",
+                             side_effect=lambda old: order.append(("retire", old.id))), \
                 patch.object(engine.egress, "ensure_line", lambda i, s: None), \
                 patch.object(engine, "_allocate_start_ports", side_effect=lambda inst, client: inst), \
                 patch.object(engine.cfg, "write_instance_json", lambda i, s: None), \
@@ -320,56 +316,32 @@ class EnginePathTests(unittest.TestCase):
             engine._start_reserved(inst, {}, False, "test")
 
         self.assertEqual(order, [
-            ("stop", engine.ENGINE_STOP_TIMEOUT_SECONDS),
-            ("remove", False),
+            ("retire", "old-id"),
             ("settle", engine.PCSC_RELEASE_SETTLE_SECONDS),
             ("create",),
             ("start",),
         ])
 
-    def test_wedged_engine_uses_forced_removal_only_as_fallback(self):
+    def test_pending_retirement_prevents_removal_and_pcsc_reuse(self):
         engine = self.engine_module()
-        removed = []
-
-        class _Container:
-            name = "mdd-sim-gateway-engine-sim1"
-
-            def stop(self, timeout):
-                raise RuntimeError("daemon did not stop the container")
-
-            def remove(self, force=False):
-                removed.append(force)
-
-        with patch.object(engine.time, "sleep") as settle:
-            self.assertTrue(engine._retire_container(_Container(), settle_pcsc=True))
-
-        self.assertEqual(removed, [True])
-        settle.assert_called_once_with(engine.PCSC_RELEASE_SETTLE_SECONDS)
+        error = engine.engine_retirement.RetirementError("shutdown_pending")
+        with patch.object(engine.engine_retirement, "retire", side_effect=error), \
+                patch.object(engine.time, "sleep") as settle:
+            with self.assertRaises(engine.engine_retirement.RetirementError):
+                engine._retire_container(object(), settle_pcsc=True)
+        settle.assert_not_called()
 
     def test_plain_stop_is_graceful_without_a_replacement_delay(self):
         engine = self.engine_module()
-        calls = []
-
-        class _Container:
-            id = "current-id"
-            name = "mdd-sim-gateway-engine-sim1"
-            attrs = {"Config": {"Labels": {engine.MANAGED_LABEL: "true"}}}
-
-            def stop(self, timeout):
-                calls.append(("stop", timeout))
-
-            def remove(self, force=False):
-                calls.append(("remove", force))
-
-        client = SimpleNamespace(containers=SimpleNamespace(get=lambda name: _Container()))
-        with patch.object(engine, "_client", lambda: client), \
+        container = SimpleNamespace(id="current-id", attrs={"Config": {
+            "Labels": {engine.MANAGED_LABEL: "true", "io.mdd-sim-gateway.component": "engine"}}})
+        client = SimpleNamespace(containers=SimpleNamespace(get=lambda name: container))
+        with tempfile.TemporaryDirectory() as temp, patch.object(engine, "DATA_DIR", temp), \
+                patch.object(engine, "_client", lambda: client), \
+                patch.object(engine.engine_retirement, "retire") as retire, \
                 patch.object(engine.time, "sleep") as settle:
             self.assertTrue(engine.stop("sim1"))
-
-        self.assertEqual(calls, [
-            ("stop", engine.ENGINE_STOP_TIMEOUT_SECONDS),
-            ("remove", False),
-        ])
+        retire.assert_called_once_with(container)
         settle.assert_not_called()
 
     def test_engine_recreation_clears_stale_runtime_observations(self):
@@ -536,7 +508,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
             with patch.object(engine, "_instance_paths", lambda iid: (str(base), str(base))), \
                     patch.object(engine, "capture_diagnostics",
                                  lambda iid, inst, b, reason: order.append(("capture", reason))), \
-                    patch.object(engine, "stop", lambda iid: order.append(("stop", iid)) or True):
+                    patch.object(engine, "_stop_locked", lambda iid, generation: order.append(("stop", iid)) or True):
                 engine.capture_and_stop("1", {"mcc": "310"}, "health-freeze:registering")
         self.assertEqual(order, [("capture", "health-freeze:registering"), ("stop", "1")])
 

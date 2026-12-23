@@ -7,9 +7,12 @@ binding the real functions to a stand-in object: the assertions below run the sh
 not a description of it.
 """
 import ast
+import os
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 SOURCE = Path(__file__).resolve().parent.parent / "engine" / "swu_ike.py"
 WANTED = {"_rekey_tick", "_rekey_give_up", "_rekey_select_timeout", "_liveness_tick",
@@ -18,19 +21,19 @@ WANTED = {"_rekey_tick", "_rekey_give_up", "_rekey_select_timeout", "_liveness_t
           "_schedule_peer_reauth", "_peer_reauth_tick"}
 
 
-def _load_methods():
+def _load_methods(wanted=WANTED, **overrides):
     """Compile just the rekey methods out of swu_ike, with time.monotonic available."""
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     picked = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in WANTED:
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
             picked.append(node)
     module = ast.Module(body=picked, type_ignores=[])
-    namespace = {"time": __import__("time"), "swu_log": lambda *_a, **_k: None,
+    namespace = {"time": time, "swu_log": lambda *_a, **_k: None,
                  "stability_event": lambda *_a, **_k: None, "NO_PROPOSAL_CHOSEN": 14,
-                 "NO_ADDITIONAL_SAS": 35}
+                 "NO_ADDITIONAL_SAS": 35, **overrides}
     exec(compile(module, str(SOURCE), "exec"), namespace)  # noqa: S102
-    return {name: namespace[name] for name in WANTED}
+    return {name: namespace[name] for name in wanted}
 
 
 METHODS = _load_methods()
@@ -118,6 +121,33 @@ class UnansweredRekeyTests(unittest.TestCase):
                 return
             tunnel._rekey_sent_at -= tunnel.rekey_response_timeout
             tunnel._rekey_tick()
+
+    def test_liveness_timeout_has_one_delete_and_one_terminal_event(self):
+        event = Mock()
+        methods = _load_methods({"_liveness_tick", "_rekey_teardown", "state_delete", "close_dataplane"},
+                                stability_event=event, IKE=1, os=os)
+        now = time.monotonic()
+        tunnel = FakeTunnel(_last_rx=now - 90, _stability_sample_at=now,
+                            _liveness_outstanding=3, liveness_retries=3, esp_workers=[],
+                            tunnel=os.open(os.devnull, os.O_RDONLY), delete_routes=Mock(),
+                            create_INFORMATIONAL_delete=Mock(return_value=b"delete"))
+        for name, method in methods.items():
+            setattr(tunnel, name, types.MethodType(method, tunnel))
+        try:
+            with self.assertRaises(SystemExit):
+                tunnel._liveness_tick()
+            tunnel.close_dataplane()
+            self.assertEqual(tunnel.sent, [b"delete"])
+            tunnel.delete_routes.assert_called_once()
+            self.assertIsNone(tunnel.tunnel)
+            self.assertEqual(tunnel.reject_reason_code, "liveness_timeout")
+            self.assertEqual(tunnel.reject_reason_policy, "transient")
+            event.assert_called_once()
+            self.assertEqual(event.call_args.args, ("tunnel_down",))
+            self.assertEqual(event.call_args.kwargs["attempt"], 3)
+        finally:
+            if tunnel.tunnel is not None:
+                os.close(tunnel.tunnel)
 
     def test_an_unanswered_request_is_retransmitted_verbatim(self):
         tunnel = self._fire_due_rekey()
