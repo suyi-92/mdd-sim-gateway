@@ -121,8 +121,9 @@ running_managed_containers() { docker ps -q --filter "label=$MANAGED_LABEL" --fi
 
 remember_run_state() {
   CONTROL_WAS_ACTIVE=0 ORCHESTRATOR_WAS_ACTIVE=0
-  service_is_active "$CONTROL_UNIT" && CONTROL_WAS_ACTIVE=1
-  service_is_active "$ORCHESTRATOR_UNIT" && ORCHESTRATOR_WAS_ACTIVE=1
+  if service_is_active "$CONTROL_UNIT"; then CONTROL_WAS_ACTIVE=1; fi
+  if service_is_active "$ORCHESTRATOR_UNIT"; then ORCHESTRATOR_WAS_ACTIVE=1; fi
+  return 0
 }
 
 stop_runtime() {

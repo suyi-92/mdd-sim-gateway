@@ -721,6 +721,21 @@ stop_runtime
 
     @unittest.skipIf(os.name == "nt" or not shutil.which("bash"),
                      "Linux bash syntax gate runs in the supported guest environment")
+    def test_remember_run_state_returns_zero_when_services_are_stopped(self):
+        fn = shell_function(MDDCTL, "remember_run_state")
+        script = (
+            "set -Eeuo pipefail\n"
+            "CONTROL_UNIT=ctrl ORCHESTRATOR_UNIT=orch\n"
+            "service_is_active() { return 1; }\n"
+            f"{fn}\n"
+            "remember_run_state\n"
+            'printf "%s:%s" "$CONTROL_WAS_ACTIVE" "$ORCHESTRATOR_WAS_ACTIVE"\n'
+        )
+        res = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+        self.assertEqual(res.stdout, "0:0")
+
+    @unittest.skipIf(os.name == "nt" or not shutil.which("bash"),
+                     "Linux bash syntax gate runs in the supported guest environment")
     def test_shell_syntax(self):
         subprocess.run(["bash", "-n", str(ROOT / "bootstrap.sh"), str(ROOT / "install.sh"),
                         str(ROOT / "scripts/mddctl")], check=True)
