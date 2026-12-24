@@ -362,6 +362,7 @@ EPDG_ADDRESS_MAX = int(os.environ.get("MDD_EPDG_ADDRESS_MAX", "64"))
 # retransmit forever.
 EPDG_FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
 EPDG_DOH_HOST = os.environ.get("MDD_EPDG_DOH_HOST", "cloudflare-dns.com")
+EPDG_DOH_FALLBACK_HOST = os.environ.get("MDD_EPDG_DOH_FALLBACK_HOST", "dns.google")
 EPDG_DOH_TIMEOUT = float(os.environ.get("MDD_EPDG_DOH_TIMEOUT", "8"))
 EPDG_DOH_CACHE_TTL = float(os.environ.get("MDD_EPDG_DOH_CACHE_TTL", "60"))
 # Xray is a separate process beside sing-box. Once a country TUN exists, UDP resolver
@@ -634,36 +635,84 @@ def resolve_ipv4_direct_dns_tcp(host: str, timeout: float = PROXY_SERVER_DNS_TIM
     raise RuntimeError("direct TCP DNS lookup failed") from last_error
 
 
-def resolve_ipv4_via_socks_doh(host: str, proxy_host: str, proxy_port: int,
-                                timeout: float = EPDG_DOH_TIMEOUT) -> tuple[list[str], float]:
-    """Resolve an ePDG over HTTPS inside its country exit, bypassing host Fake-IP DNS."""
+def _doh_endpoints() -> list[tuple[str, str]]:
+    """Ordered unique (host, path) DoH JSON endpoints for proxy-side ePDG lookup."""
+    endpoints: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in (EPDG_DOH_HOST, EPDG_DOH_FALLBACK_HOST):
+        spec = str(raw or "").strip()
+        if not spec:
+            continue
+        if "/" in spec:
+            doh_host, rest = spec.split("/", 1)
+            doh_host = doh_host.strip()
+            doh_path = "/" + rest.lstrip("/")
+        else:
+            doh_host = spec
+            doh_path = "/resolve" if doh_host.lower() == "dns.google" else "/dns-query"
+        if not doh_host:
+            continue
+        pair = (doh_host, doh_path)
+        if pair not in seen:
+            seen.add(pair)
+            endpoints.append(pair)
+    return endpoints or [("cloudflare-dns.com", "/dns-query")]
+
+
+def _query_doh_ipv4(host: str, doh_host: str, doh_path: str,
+                    proxy_host: str, proxy_port: int,
+                    timeout: float) -> tuple[list[str], float]:
     query = urllib.parse.urlencode({"name": str(host), "type": "A"})
-    request = (f"GET /dns-query?{query} HTTP/1.1\r\n"
-               f"Host: {EPDG_DOH_HOST}\r\n"
+    request = (f"GET {doh_path}?{query} HTTP/1.1\r\n"
+               f"Host: {doh_host}\r\n"
                "Accept: application/dns-json\r\n"
                "User-Agent: mdd-sim-gateway\r\n"
                "Connection: close\r\n\r\n").encode("ascii")
     try:
-        with _socks5_connect(proxy_host, proxy_port, EPDG_DOH_HOST, 443, timeout) as stream:
+        with _socks5_connect(proxy_host, proxy_port, doh_host, 443, timeout) as stream:
             context = ssl.create_default_context()
-            with context.wrap_socket(stream, server_hostname=EPDG_DOH_HOST) as tls:
+            with context.wrap_socket(stream, server_hostname=doh_host) as tls:
                 tls.sendall(request)
                 response = http.client.HTTPResponse(tls, method="GET")
                 response.begin()
                 if response.status != 200:
-                    raise RuntimeError(f"proxy DoH resolver returned HTTP {response.status}")
+                    raise RuntimeError(f"proxy DoH resolver ({doh_host}) returned HTTP {response.status}")
                 body = response.read(131073)
                 response.close()
         if len(body) > 131072:
-            raise RuntimeError("proxy DoH response is too large")
+            raise RuntimeError(f"proxy DoH response ({doh_host}) is too large")
         document = json.loads(body.decode("utf-8"))
     except RuntimeError:
         raise
     except (OSError, http.client.HTTPException, UnicodeError, ValueError) as exc:
-        raise RuntimeError(f"proxy DoH lookup failed: {exc}") from exc
+        raise RuntimeError(f"proxy DoH lookup ({doh_host}) failed: {exc}") from exc
     if not isinstance(document, dict):
-        raise RuntimeError("proxy DoH resolver returned an invalid document")
+        raise RuntimeError(f"proxy DoH resolver ({doh_host}) returned an invalid document")
     return _parse_doh_ipv4(document)
+
+
+def resolve_ipv4_via_socks_doh(host: str, proxy_host: str, proxy_port: int,
+                                timeout: float = EPDG_DOH_TIMEOUT) -> tuple[list[str], float]:
+    """Resolve an ePDG over HTTPS inside its country exit, bypassing host Fake-IP DNS.
+
+    Falls back across configured DoH JSON resolvers (e.g. cloudflare-dns.com -> dns.google)
+    when the primary returns a transient failure or a CNAME-only NODATA answer with no A
+    records, while preserving terminal carrier placeholder errors immediately.
+    """
+    endpoints = _doh_endpoints()
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    last_error: RuntimeError | None = None
+    for index, (doh_host, doh_path) in enumerate(endpoints):
+        left = len(endpoints) - index
+        remaining = max(0.5, deadline - time.monotonic())
+        attempt_timeout = remaining if left == 1 else max(0.5, remaining / left)
+        try:
+            return _query_doh_ipv4(host, doh_host, doh_path, proxy_host, proxy_port, attempt_timeout)
+        except EpdgPlaceholderError:
+            raise
+        except RuntimeError as exc:
+            last_error = exc
+    raise last_error or RuntimeError("proxy DoH lookup failed")
 
 
 def node_keyword_matches(name: str, keyword: str) -> bool:
@@ -882,6 +931,7 @@ class Orchestrator:
         # when the inherited host resolver returns a Clash-style Fake-IP.
         self.epdg_proxy_dns: dict[str, tuple[float, list[str]]] = {}
         self.epdg_fake_dns_reported: set[str] = set()
+        self.epdg_refresh_degraded: set[str] = set()
         # Proxy server names must be resolved before Xray sends UDP through a country TUN.
         # Keep a stable address while it remains in DNS to avoid restarting a healthy exit.
         self.proxy_server_dns: dict[str, tuple[float, str, str]] = {}
@@ -4266,6 +4316,8 @@ class Orchestrator:
                 return list(cached[1])
             addresses, ttl = resolve_ipv4_via_socks_doh(
                 host, proxy_host, int(proxy_port), EPDG_DOH_TIMEOUT)
+            if not addresses:
+                raise RuntimeError("proxy DoH resolver returned no public IPv4 ePDG address")
             self.epdg_proxy_dns[key] = (now + max(15.0, ttl), list(addresses))
             return list(addresses)
         result = set()
@@ -4352,7 +4404,7 @@ class Orchestrator:
         proxy = desired.get("proxy") or {}
         fingerprint = hashlib.sha256(json.dumps(
             proxy, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-        lines_status, wanted, owners = {}, set(), {}
+        lines_status, wanted, owners, owner_keys, fresh_owners = {}, set(), {}, {}, set()
         exits_state = {}
         try:
             if not proxy.get("enabled"):
@@ -4410,29 +4462,80 @@ class Orchestrator:
                 elif exit_state.get("ready") and exit_state.get("mode") != "direct":
                     try:
                         state["epdg"] = host
-                        answers = self.resolve(host, str(exit_state.get("proxy_host") or ""),
-                                               int(exit_state.get("proxy_port") or 0))
-                        if not answers:
-                            raise RuntimeError("ePDG DNS returned no IPv4 address")
-                        resolved = [ip for ip in answers if not unusable_epdg_address(ip)]
-                        if not resolved:
-                            raise EpdgPlaceholderError("ePDG DNS returned only placeholder addresses: "
-                                                       + ", ".join(answers))
-                        addresses = self.retained_epdg_addresses(f"{country}:{host}", resolved)
+                        epdg_key = f"{country}:{host}"
+                        resolved: list[str] = []
+                        refresh_error = ""
+                        try:
+                            answers = self.resolve(host, str(exit_state.get("proxy_host") or ""),
+                                                   int(exit_state.get("proxy_port") or 0))
+                            if not answers:
+                                raise RuntimeError("ePDG DNS returned no IPv4 address")
+                            resolved = [ip for ip in answers if not unusable_epdg_address(ip)]
+                            if not resolved:
+                                raise EpdgPlaceholderError(
+                                    "ePDG DNS returned only placeholder addresses: "
+                                    + ", ".join(answers))
+                        except EpdgPlaceholderError:
+                            raise
+                        except Exception as exc:
+                            refresh_error = str(exc)
+
+                        if resolved:
+                            addresses = self.retained_epdg_addresses(epdg_key, resolved)
+                            if epdg_key in self.epdg_refresh_degraded:
+                                self.epdg_refresh_degraded.discard(epdg_key)
+                                self.log(f"ePDG DNS refresh recovered for {host} ({country.upper()})")
+                        else:
+                            # Never pull host routes out from under a live tunnel on a transient
+                            # DNS refresh miss (such as a short-TTL CNAME NODATA blip): doing so
+                            # dumps ESP/IKE traffic onto the unproxied host default route. Keep
+                            # any non-expired retained addresses routed until DNS recovers or
+                            # they naturally age out of EPDG_ADDRESS_TTL.
+                            addresses = self.retained_epdg_addresses(epdg_key, [])
+                            if not addresses:
+                                raise RuntimeError(refresh_error)
+
                         iface = exit_state["interface"]
+                        resolved_set = set(resolved)
+                        kept: list[str] = []
                         for ip in addresses:
+                            is_fresh = ip in resolved_set
                             if ip in owners and owners[ip] != iface:
-                                if ip not in resolved:
+                                if not is_fresh:
                                     # A retained address the carrier has since handed to another
                                     # country. The fresh answer wins; stop routing the old one.
-                                    self.epdg_seen.get(f"{country}:{host}", {}).pop(ip, None)
+                                    self.epdg_seen.get(epdg_key, {}).pop(ip, None)
                                     continue
-                                raise RuntimeError(f"ePDG {ip} is already assigned to another country exit")
-                            owners[ip] = iface; wanted.add((ip, iface))
-                        # What DNS says right now vs everything kept routed for live tunnels.
-                        state["addresses"] = resolved
-                        state["routed_addresses"] = addresses
+                                if ip not in fresh_owners:
+                                    prev_iface = owners[ip]
+                                    prev_key = owner_keys.get(ip)
+                                    wanted.discard((ip, prev_iface))
+                                    if prev_key:
+                                        self.epdg_seen.get(prev_key, {}).pop(ip, None)
+                                else:
+                                    raise RuntimeError(
+                                        f"ePDG {ip} is already assigned to another country exit")
+                            owners[ip] = iface
+                            owner_keys[ip] = epdg_key
+                            if is_fresh:
+                                fresh_owners.add(ip)
+                            wanted.add((ip, iface))
+                            kept.append(ip)
+                        if not kept:
+                            raise RuntimeError(refresh_error or "ePDG DNS returned no routable IPv4 address")
+                        # What DNS says right now (or retained addresses during a transient miss)
+                        # vs everything kept routed for live tunnels.
+                        state["addresses"] = resolved if resolved else kept
+                        state["routed_addresses"] = kept
+                        if refresh_error:
+                            state["dns_refresh_error"] = refresh_error
+                            if epdg_key not in self.epdg_refresh_degraded:
+                                self.epdg_refresh_degraded.add(epdg_key)
+                                self.log(f"ePDG DNS refresh failed for {host} ({country.upper()}); "
+                                         f"keeping {len(kept)} retained route(s): {refresh_error}")
                     except EpdgPlaceholderError as exc:
+                        self.epdg_seen.pop(f"{country}:{host}", None)
+                        self.epdg_refresh_degraded.discard(f"{country}:{host}")
                         state = {**state, "ready": False, "terminal": True,
                                  "error_code": "epdg_placeholder", "error": str(exc)}
                     except Exception as exc:

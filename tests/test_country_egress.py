@@ -678,6 +678,107 @@ class EpdgFakeIpResolutionTests(unittest.TestCase):
         self.assertEqual(addresses, ["31.94.76.1", "31.94.76.9"])
         self.assertEqual(ttl, 70)
 
+    def test_doh_falls_back_to_secondary_when_primary_returns_cname_only_nodata(self):
+        seen = []
+
+        def fake_query(host, doh_host, doh_path, proxy_host, proxy_port, timeout):
+            seen.append((doh_host, doh_path))
+            if doh_host == "cloudflare-dns.com":
+                return orch._parse_doh_ipv4({
+                    "Status": 0,
+                    "Answer": [{"type": 5, "data": "epdg.epc.drz1.example.", "TTL": 45}],
+                    "Authority": [{"type": 6, "data": "ns.example. hostmaster.example. 1 2 3 4 60", "TTL": 45}],
+                })
+            return (["208.54.2.163", "208.54.34.3"], 30.0)
+
+        with patch.object(orch, "EPDG_DOH_HOST", "cloudflare-dns.com"), \
+                patch.object(orch, "EPDG_DOH_FALLBACK_HOST", "dns.google"), \
+                patch.object(orch, "_query_doh_ipv4", side_effect=fake_query):
+            addresses, ttl = orch.resolve_ipv4_via_socks_doh("epdg.example", "127.0.0.1", 22082, 8.0)
+
+        self.assertEqual(addresses, ["208.54.2.163", "208.54.34.3"])
+        self.assertEqual(ttl, 30.0)
+        self.assertEqual(seen, [("cloudflare-dns.com", "/dns-query"), ("dns.google", "/resolve")])
+
+    def test_doh_placeholder_is_terminal_without_querying_fallback(self):
+        seen = []
+
+        def fake_query(host, doh_host, doh_path, proxy_host, proxy_port, timeout):
+            seen.append((doh_host, doh_path))
+            return orch._parse_doh_ipv4({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]})
+
+        with patch.object(orch, "EPDG_DOH_HOST", "cloudflare-dns.com"), \
+                patch.object(orch, "EPDG_DOH_FALLBACK_HOST", "dns.google"), \
+                patch.object(orch, "_query_doh_ipv4", side_effect=fake_query):
+            with self.assertRaises(orch.EpdgPlaceholderError):
+                orch.resolve_ipv4_via_socks_doh("epdg.example", "127.0.0.1", 22082, 8.0)
+
+        self.assertEqual(seen, [("cloudflare-dns.com", "/dns-query")])
+
+    def test_reconcile_proxy_retains_live_routes_on_transient_dns_refresh_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Orchestrator(Path(temp), Path.cwd(), dry_run=True)
+            proxy = {"enabled": True, "exits": {"de": {"enabled": True, "mode": "manual"}}}
+            settings = {"proxy": proxy}
+            inst = {"id": "10", "mcc": "262", "mnc": "02"}
+            selected = {"ready": True, "mode": "manual", "interface": "mdd-de",
+                        "proxy_host": "127.0.0.1", "proxy_port": 22082,
+                        "config_revision": egress.country_exit_revision(proxy, "de")}
+            desired = egress.desired_document([inst], settings)
+            with patch.object(app, "build_proxy_config", return_value=({}, {"de": selected})), \
+                    patch.object(app, "apply_singbox"), patch.object(app, "apply_routes") as routes, \
+                    patch.object(app, "resolve", side_effect=[
+                        ["208.54.2.163", "208.54.34.3"],
+                        RuntimeError("proxy DoH resolver returned no public IPv4 ePDG address"),
+                        RuntimeError("proxy DoH resolver returned no public IPv4 ePDG address"),
+                    ]):
+                app.reconcile_proxy(desired)
+                self.assertEqual(routes.call_args[0][0],
+                                 {("208.54.2.163", "mdd-de"), ("208.54.34.3", "mdd-de")})
+                # Second cycle hits transient DoH NODATA: live routes must stay installed.
+                app.reconcile_proxy(desired)
+                self.assertEqual(routes.call_args[0][0],
+                                 {("208.54.2.163", "mdd-de"), ("208.54.34.3", "mdd-de")})
+                degraded = json.loads(app.status_path.read_text())["lines"]["10"]
+                self.assertTrue(degraded["ready"])
+                self.assertEqual(degraded["addresses"], ["208.54.2.163", "208.54.34.3"])
+                self.assertEqual(degraded["routed_addresses"], ["208.54.2.163", "208.54.34.3"])
+                self.assertIn("no public IPv4", degraded["dns_refresh_error"])
+                # Once retained entries naturally age out, transient failure fails closed.
+                epdg_key = f"de:{desired['lines'][0]['epdg']}"
+                for ip in list(app.epdg_seen[epdg_key]):
+                    app.epdg_seen[epdg_key][ip] = time.time() - 1
+                app.reconcile_proxy(desired)
+                self.assertEqual(routes.call_args[0][0], set())
+                expired = json.loads(app.status_path.read_text())["lines"]["10"]
+                self.assertFalse(expired["ready"])
+                self.assertIn("no public IPv4", expired["error"])
+
+    def test_reconcile_proxy_evicts_retained_routes_on_placeholder_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Orchestrator(Path(temp), Path.cwd(), dry_run=True)
+            proxy = {"enabled": True, "exits": {"de": {"enabled": True, "mode": "manual"}}}
+            settings = {"proxy": proxy}
+            inst = {"id": "10", "mcc": "262", "mnc": "02"}
+            selected = {"ready": True, "mode": "manual", "interface": "mdd-de",
+                        "proxy_host": "127.0.0.1", "proxy_port": 22082,
+                        "config_revision": egress.country_exit_revision(proxy, "de")}
+            desired = egress.desired_document([inst], settings)
+            with patch.object(app, "build_proxy_config", return_value=({}, {"de": selected})), \
+                    patch.object(app, "apply_singbox"), patch.object(app, "apply_routes") as routes, \
+                    patch.object(app, "resolve", side_effect=[
+                        ["208.54.2.163"],
+                        orch.EpdgPlaceholderError("ePDG DNS returned only placeholder addresses: 127.0.0.1"),
+                    ]):
+                app.reconcile_proxy(desired)
+                self.assertEqual(routes.call_args[0][0], {("208.54.2.163", "mdd-de")})
+                app.reconcile_proxy(desired)
+                self.assertEqual(routes.call_args[0][0], set())
+                state = json.loads(app.status_path.read_text())["lines"]["10"]
+                self.assertFalse(state["ready"])
+                self.assertTrue(state["terminal"])
+                self.assertEqual(state["error_code"], "epdg_placeholder")
+
     def test_engine_readiness_waits_past_a_stale_fake_ip_snapshot(self):
         settings = {"proxy": {"enabled": True,
                               "exits": {"gb": {"enabled": True}}}}
