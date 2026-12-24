@@ -7,6 +7,7 @@ import { formatBytes } from '../mmsAttachments.js'
 import { useI18n } from '../i18n.jsx'
 import { formatPhoneNumberDisplay } from '../phoneNumberDisplay.js'
 import { retainedSmsAvailability, retainedSmsError } from '../cellularSmsAvailability.js'
+import { liveSourceForLine } from '../simSelectorState.js'
 
 import { displayedMessageWatermark } from '../messageReadWatermark.js'
 
@@ -115,6 +116,7 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
   const selectedDevice = devices.find((device) => device.present === true
     && device.device_type === 'modem'
     && String(device.instance_id || '') === String(id || ''))
+  const linePresent = Boolean(selected && liveSourceForLine(selected, cards, devices))
   const cellularAvailable = Boolean(selectedDevice)
   const retainedSms = retainedSmsAvailability(selectedDevice, Boolean(loadErrors?.devices))
   // Absent settings (not loaded yet, or an older backend without the endpoint) never block
@@ -577,7 +579,7 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
   const send = async () => {
     // React state is updated asynchronously, so `sending` alone leaves a short window where
     // a double click or a repeating Enter key can submit the same billable SMS twice.
-    if (sendingRef.current) return
+    if (sendingRef.current || !linePresent) return
     const to = peer || newTo
     if (!to || (!text && !attachments.length)) return
     if (attachments.length) {
@@ -727,7 +729,7 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
   if (loadErrors?.instances && !id) return <p className="u-error">{tr('Loading failed')}</p>
   if (!id) return (
     <div>
-      <SimSelector instances={instances} cards={cards} devices={devices} selected={selected} setSelected={setSelected} showDetails showToast={showToast} unreadLines={unreadLines} />
+      <SimSelector instances={instances} cards={cards} devices={devices} selected={selected} setSelected={setSelected} showDetails showToast={showToast} unreadLines={unreadLines} includeOfflineUnread />
       <div style={{ color: 'var(--text-dim)' }}>{tr('Select a SIM / line to view and send messages.')}</div>
     </div>
   )
@@ -735,11 +737,11 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
   return (
     <div className="u-communication-page">
       <div style={{ flexShrink: 0 }}>
-        <SimSelector instances={instances} cards={cards} devices={devices} selected={selected} setSelected={setSelected} showDetails showToast={showToast} unreadLines={unreadLines} />
+        <SimSelector instances={instances} cards={cards} devices={devices} selected={selected} setSelected={setSelected} showDetails showToast={showToast} unreadLines={unreadLines} includeOfflineUnread />
       </div>
       <div className={`u-messages-layout u-messages-split ${paneOpen ? 'in-conversation' : ''}`}>
       <div className="card u-message-thread-list u-messages-list" style={{ padding: 12, overflow: 'auto', minHeight: 0 }}>
-        <button className="btn btn-primary" style={{ width: '100%', marginBottom: 8 }} onClick={() => { setPeer(null); setMsgs([]); setMessagesLoading(false); setComposing(true) }}>+ {tr('New message')}</button>
+        <button className="btn btn-primary" style={{ width: '100%', marginBottom: 8 }} disabled={!linePresent} onClick={() => { setPeer(null); setMsgs([]); setMessagesLoading(false); setComposing(true) }}>+ {tr('New message')}</button>
         {threads.length > 0 &&
           <button className="btn btn-ghost" style={{ width: '100%', marginBottom: 10, color: '#ef4444', fontSize: 12 }}
             onClick={clearAll}>{tr('Clear all conversations')}</button>}
@@ -886,9 +888,14 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
           })}
           </div>
         </div>
-        <div onPaste={onComposerPaste} onDrop={onComposerDrop}
-          onDragOver={(e) => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault() }}
+        <div onPaste={linePresent ? onComposerPaste : undefined} onDrop={linePresent ? onComposerDrop : undefined}
+          onDragOver={(e) => { if (linePresent && Array.from(e.dataTransfer?.types || []).includes('Files')) e.preventDefault() }}
           style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 12, borderTop: '1px solid var(--border)', flexShrink: 0 }}>
+          {!linePresent && (
+            <div role="status" style={{ fontSize: 12, color: 'var(--text-mute)' }}>
+              {tr('This SIM is currently offline or switched out. You can read history and mark messages read, but sending requires inserting or switching back to this SIM.')}
+            </div>
+          )}
           {attachments.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {attachments.map((a) => {
@@ -949,14 +956,14 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
               accept={acceptAttribute(mmsFormats)}
               style={{ display: 'none' }}
               onChange={(e) => { addAttachments(e.target.files); e.target.value = '' }} />
-            <button className="btn btn-ghost" type="button" disabled={sending || mmsDisabled}
+            <button className="btn btn-ghost" type="button" disabled={sending || mmsDisabled || !linePresent}
               title={mmsDisabled ? tr('MMS is not configured for this line') : tr('Attach files, or paste or drop them here')}
               aria-label={tr('Attach files')}
               onClick={() => fileInputRef.current?.click()} style={{ padding: '6px 10px' }}>📎</button>
             {attachments.length === 0 ? (
               <label className="u-inline-field u-message-route-field">
                 <span>{tr('Send via')}</span>
-                <select value={transport} disabled={sending}
+                <select value={transport} disabled={sending || !linePresent}
                   onChange={(e) => setTransport(e.target.value)}
                   aria-label={tr('Send via')}
                   title={!cellularAvailable ? tr('This line does not have an available cellular modem.') : ''}
@@ -971,7 +978,7 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
             ) : (
               <span style={{ fontSize: 12, color: 'var(--text-mute)', whiteSpace: 'nowrap' }}>{tr('Sent as MMS')}</span>
             )}
-            <input placeholder={tr('Type a message…')} value={text} disabled={sending}
+            <input placeholder={tr('Type a message…')} value={text} disabled={sending || !linePresent}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key !== 'Enter') return
@@ -979,7 +986,7 @@ export default function Messages({ selected, subscribe, showToast, instances, ca
                 if (!e.repeat) send()
               }} style={{ flex: '1 1 220px' }} />
             <button className="btn btn-primary"
-              disabled={sending || (!peer && !newTo) || (!text && !attachments.length)
+              disabled={sending || !linePresent || (!peer && !newTo) || (!text && !attachments.length)
                 || (attachments.length > 0 && attachmentsBusy)}
               onClick={send}>{tr('Send')}</button>
           </div>
