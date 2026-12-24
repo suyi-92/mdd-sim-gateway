@@ -727,7 +727,7 @@ stop_runtime
             "set -Eeuo pipefail\n"
             "CONTROL_UNIT=ctrl ORCHESTRATOR_UNIT=orch\n"
             "service_is_active() { return 1; }\n"
-            f"{fn}\n"
+            f"{fn}\n}}\n"
             "remember_run_state\n"
             'printf "%s:%s" "$CONTROL_WAS_ACTIVE" "$ORCHESTRATOR_WAS_ACTIVE"\n'
         )
