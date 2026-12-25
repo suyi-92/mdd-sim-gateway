@@ -103,13 +103,75 @@ def nameservers() -> list[str]:
         return []
 
 
+# Exact bare-line phase boundaries emitted by swu_ike.py when a fresh attach attempt begins
+# ("STATE 1:", clearing prior attempt rejections) or when IKE_SA_INIT succeeds ("STATE 2:",
+# clearing any recovered COOKIE or INVALID_KE_PAYLOAD DH-group retry from STATE 1). Retry
+# lines such as "STATE 1 (retry 1):" deliberately do not match.
+_IKE_PHASE_BOUNDARY_LINES = frozenset({
+    "state 1:",
+    "state 2:",
+})
+
+_IKE_RECOVERY_MARKERS = (
+    "tunnel connected",
+    "state connected.",
+    "child_sa rekey complete",
+    "ike sa rekeyed",
+    # Non-fatal proactive rekey abandonments explicitly preserve the live SA and are not
+    # tunnel-establishment failures.
+    "keeping the established sa",
+    "keeping the established ike sa",
+    # Late or duplicate CREATE_CHILD_SA error replies decoded after completion are explicitly
+    # discarded by swu_ike and must not retroactively condemn the tunnel.
+    "ignoring unexpected create_child_sa response",
+    "ignoring duplicate create_child_sa response",
+)
+
+# Log lines emitted when swu_ike itself refuses an ePDG-initiated CREATE_CHILD_SA with
+# NO_PROPOSAL_CHOSEN; they must not be attributed as the carrier rejecting our IKE proposal.
+_IKE_LOCAL_PROPOSAL_REFUSAL_MARKERS = (
+    "replying no_proposal_chosen",
+    "falling back to no_proposal_chosen",
+    "-> no_proposal_chosen",
+)
+
+_TERMINAL_PROPOSAL_CODES = frozenset({
+    "no_proposal_chosen",
+    "invalid_syntax",
+    "invalid_ke_payload",
+})
+
+
+def _unrecovered_ike_log(log: str) -> str:
+    """Return only unrecovered charon log lines from the current attach/rekey phase.
+
+    A prior attach attempt ("STATE 1:"), a completed IKE_SA_INIT phase ("STATE 2:", e.g. after
+    an INVALID_KE_PAYLOAD DH-group retry), a recovered rekey or keep-SA outcome, a locally
+    sent NO_PROPOSAL_CHOSEN refusal, or a late ignored CREATE_CHILD_SA duplicate must not
+    outlive recovery and misclassify a later failure or container rebuild.
+    """
+    lines = log.splitlines()
+    last_boundary = -1
+    for idx, line in enumerate(lines):
+        bare = engine._DISPLAY_TIMESTAMP.sub("", line, count=1).strip().lower()
+        if bare in _IKE_PHASE_BOUNDARY_LINES or any(
+                marker in bare for marker in _IKE_RECOVERY_MARKERS):
+            last_boundary = idx
+    tail = lines[last_boundary + 1:] if last_boundary >= 0 else lines
+    filtered = [
+        line for line in tail
+        if not any(marker in line.lower() for marker in _IKE_LOCAL_PROPOSAL_REFUSAL_MARKERS)
+    ]
+    return "\n".join(filtered)
+
+
 def classify_ike(iid: str, swu: dict | None = None) -> tuple[str, str]:
     """Inspect recent charon (IKE) log to classify why the tunnel isn't up."""
     log = engine.charon_log(iid, 400)
     usim = engine.usim_status(iid)
     if swu is None:
         swu = engine.read_run_json(iid, "swu_status.json") or {}
-    low = log.lower()
+    low = _unrecovered_ike_log(log).lower()
     # swu_ike publishes the exact terminal action before its supervisor re-establishes the
     # tunnel. Prefer that machine-readable evidence over generic words in the log tail.
     terminal = str(swu.get("reason_code") or "")
@@ -125,6 +187,8 @@ def classify_ike(iid: str, swu: dict | None = None) -> tuple[str, str]:
         return "tunnel_ike_rekey_timeout", REASONS["tunnel_ike_rekey_timeout"]
     if terminal in {"rekey_send_error", "ike_rekey_send_error"}:
         return "tunnel_rekey_send_error", REASONS["tunnel_rekey_send_error"]
+    if terminal.lower() in _TERMINAL_PROPOSAL_CODES:
+        return "tunnel_proposal", REASONS["tunnel_proposal"]
     # ePDG refused the IKE_AUTH identity BEFORE any EAP-AKA challenge (SIM never queried). This
     # is an authorization/subscription/geo decision, not a SIM/PIN fault — classify it distinctly
     # so the UI doesn't wrongly blame the SIM. New Engines publish the 3GPP no-retry policy in

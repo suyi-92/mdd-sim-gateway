@@ -76,10 +76,38 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(expected_code), kept[0])
 
     async def test_sip_evidence_retains_volte_reregister_fallback_notice(self):
-        notice = ("NOTICE[100]: VoLTE re-registration rejected with '503' (Retry-After: 135s); "
-                  "falling back to fresh initial registration in 1s")
-        kept = status.engine._sip_evidence(notice)
-        self.assertEqual(kept, [notice])
+        notice_5xx = ("NOTICE[100]: VoLTE re-registration rejected with '503' (Retry-After: 135s); "
+                      "falling back to fresh initial registration in 1s")
+        notice_401 = ("NOTICE[100]: VoLTE re-registration challenged with '401' and "
+                      "'Security-Server'; falling back to fresh initial registration in 1s")
+        dead_401 = ("NOTICE[100]: VoLTE transport shut down during '401' challenge; "
+                    "falling back to fresh initial registration in 1s")
+        dead_200 = ("NOTICE[100]: VoLTE transport shut down or unmonitored during '200' response; "
+                    "falling back to fresh initial registration in 1s")
+        send_fail = "WARNING[100]: VoLTE registration send failed; retrying in '30' seconds"
+        sched_fail = "WARNING[100]: Failed to schedule registration to server 'sip:x' from client 'sip:y'"
+        for line in (notice_5xx, notice_401, dead_401, dead_200, send_fail, sched_fail):
+            with self.subTest(line=line):
+                self.assertEqual(status.engine._sip_evidence(line), [line])
+
+    async def test_local_registration_failure_or_401_fallback_invalidates_stale_unanswered(self):
+        stale = "WARNING: No response received from 'sip:x' on registration attempt to 'sip:y', retrying in '30'"
+        cases = (
+            (f"{stale}\nNOTICE[100]: VoLTE re-registration challenged with '401' and 'Security-Server'; falling back to fresh initial registration in 1s",
+             {"kind": "rejected", "sip_status": 401}),
+            (f"{stale}\nNOTICE[100]: VoLTE transport shut down during '401' challenge; falling back to fresh initial registration in 1s",
+             {"kind": "local_failure"}),
+            (f"{stale}\nNOTICE[100]: VoLTE transport shut down or unmonitored during '200' response; falling back to fresh initial registration in 1s",
+             {"kind": "local_failure"}),
+            (f"{stale}\nWARNING[100]: VoLTE registration send failed; retrying in '30' seconds",
+             {"kind": "local_failure"}),
+            (f"{stale}\nWARNING[100]: Failed to schedule registration to server 'sip:x' from client 'sip:y'",
+             {"kind": "local_failure"}),
+        )
+        for tail, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(status.registration_failure_evidence(tail), expected)
+                self.assertFalse(status.registration_unanswered(tail))
 
     async def test_real_registration_attempt_wording_is_unanswered(self):
         real = ("schedule_retry: No response received from 'sip:x' on registration "
@@ -142,6 +170,143 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
             code, reason = status.classify_ike("1")
         self.assertEqual(code, "tunnel_no_eap")
         self.assertIn("supported EAP", reason)
+
+    async def test_recovered_child_rekey_proposal_reject_does_not_misclassify_later_outage(self):
+        # Each non-fatal recovery/completion marker must independently clear an earlier
+        # NO_PROPOSAL_CHOSEN so removing any single marker fails this test.
+        benign_logs = {
+            "tunnel_connected_only": "\n".join([
+                "[2026-12-25 02:00:03+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+            ]),
+            "state_connected_only": "\n".join([
+                "[2026-12-25 02:00:03+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:00:07+0800] STATE CONNECTED. Press q to quit, i to rekey ike, c to rekey child sa, r to reauth.",
+            ]),
+            "child_rekey_complete_only": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 02:30:07+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:30:08+0800] [swu_ike] CHILD_SA rekey complete; next proactive rekey in ~30 min",
+                "[2026-12-25 02:30:09+0800] received decoded message",
+            ]),
+            "ike_sa_rekeyed_only": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 02:30:07+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 04:30:07+0800] [swu_ike] IKE SA rekeyed (make-before-break): new SPIi=1 SPIr=2",
+            ]),
+            "child_rekey_abandoned_keeping_sa": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 02:30:07+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:30:07+0800] [swu_ike] proactive rekey abandoned (rejected by the ePDG); keeping the established SA and retrying in ~5 min. DPD still guards the tunnel.",
+            ]),
+            "ike_rekey_abandoned_keeping_ike_sa": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 04:30:07+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 04:30:07+0800] [swu_ike] proactive IKE rekey abandoned (rejected by the ePDG); keeping the established IKE SA and retrying in ~5 min. DPD still guards the tunnel.",
+            ]),
+            "late_unexpected_create_child_duplicate": "\n".join([
+                "[2026-12-25 02:30:08+0800] [swu_ike] CHILD_SA rekey complete; next proactive rekey in ~30 min",
+                "[2026-12-25 02:30:09+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:30:09+0800] [swu_ike] ignoring unexpected CREATE_CHILD_SA response message id 3 (expected 4)",
+            ]),
+            "late_duplicate_create_child_response": "\n".join([
+                "[2026-12-25 02:30:08+0800] [swu_ike] CHILD_SA rekey complete; next proactive rekey in ~30 min",
+                "[2026-12-25 02:30:09+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+                "[2026-12-25 02:30:09+0800] [swu_ike] ignoring duplicate CREATE_CHILD_SA response message id 4",
+            ]),
+            "local_epdg_rekey_refusal_replying": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 04:00:00+0800] [swu_ike] ePDG IKE SA rekey not supported; replying NO_PROPOSAL_CHOSEN",
+            ]),
+            "local_epdg_esp_rekey_refusal_arrow": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 04:00:00+0800] [swu_ike] ePDG ESP rekey for known SPI deadbeef; not accepting in place -> NO_PROPOSAL_CHOSEN (supervised re-establish)",
+            ]),
+            "local_epdg_esp_rekey_decline_fallback": "\n".join([
+                "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0",
+                "[2026-12-25 04:00:00+0800] [swu_ike] in-place ESP rekey accept declined; falling back to NO_PROPOSAL_CHOSEN",
+            ]),
+        }
+        for name, log in benign_logs.items():
+            with self.subTest(case=name), patch.multiple(
+                    status.engine,
+                    charon_log=lambda _iid, _tail=400, t=log: t,
+                    usim_status=lambda _iid: {},
+                    read_run_json=lambda _iid, _name: {"state": "DOWN"}):
+                code, _reason = status.classify_ike("1")
+            self.assertEqual(code, "tunnel_setup")
+
+    async def test_ike_classification_scopes_to_current_attempt_and_phase(self):
+        # Prior attempt pre-EAP AUTHENTICATION_FAILED must not override a new attempt's
+        # NO_PROPOSAL_CHOSEN (nor its structured terminal reason_code).
+        prior_auth_then_proposal = "\n".join([
+            "[2026-12-25 02:00:01+0800] STATE 1:",
+            "[2026-12-25 02:00:02+0800] STATE 2:",
+            "[2026-12-25 02:00:03+0800] AUTHENTICATION_FAILED before any EAP-AKA challenge",
+            "[2026-12-25 02:00:10+0800] STATE 1:",
+            "[2026-12-25 02:00:11+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+        ])
+        with patch.multiple(
+                status.engine,
+                charon_log=lambda _iid, _tail=400: prior_auth_then_proposal,
+                usim_status=lambda _iid: {},
+                read_run_json=lambda _iid, _name: {
+                    "state": "DOWN",
+                    "reason_code": "NO_PROPOSAL_CHOSEN",
+                    "reason_policy": "transient",
+                }):
+            code, _ = status.classify_ike("1")
+        self.assertEqual(code, "tunnel_proposal")
+
+        # Earlier proposal reject in a prior attempt followed by a fresh STATE 1 timeout
+        # must classify as tunnel_network.
+        prior_proposal_then_timeout = "\n".join([
+            "[2026-12-25 02:00:01+0800] STATE 1:",
+            "[2026-12-25 02:00:02+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+            "[2026-12-25 02:00:10+0800] STATE 1:",
+            "[2026-12-25 02:00:24+0800] TIMEOUT : IKE_SA_INIT",
+        ])
+        with patch.multiple(
+                status.engine,
+                charon_log=lambda _iid, _tail=400: prior_proposal_then_timeout,
+                usim_status=lambda _iid: {},
+                read_run_json=lambda _iid, _name: {"state": "DOWN"}):
+            code, _ = status.classify_ike("1")
+        self.assertEqual(code, "tunnel_network")
+
+        # Recovered INVALID_KE_PAYLOAD in STATE 1 followed by STATE 2 timeout must classify
+        # as tunnel_network, not tunnel_proposal.
+        invalid_ke_recovered_then_timeout = "\n".join([
+            "[2026-12-25 02:00:01+0800] STATE 1:",
+            "[2026-12-25 02:00:02+0800] REPEAT_STATE : INVALID_KE_PAYLOAD",
+            "[2026-12-25 02:00:02+0800] STATE 1 (retry 1):",
+            "[2026-12-25 02:00:03+0800] STATE 2:",
+            "[2026-12-25 02:00:17+0800] TIMEOUT : IKE_AUTH",
+        ])
+        with patch.multiple(
+                status.engine,
+                charon_log=lambda _iid, _tail=400: invalid_ke_recovered_then_timeout,
+                usim_status=lambda _iid: {},
+                read_run_json=lambda _iid, _name: {"state": "DOWN"}):
+            code, _ = status.classify_ike("1")
+        self.assertEqual(code, "tunnel_network")
+
+    async def test_unrecovered_proposal_reject_still_classifies_as_tunnel_proposal(self):
+        cases = (
+            "[2026-12-25 02:00:02+0800] sending IKE_SA_INIT\n"
+            "[2026-12-25 02:00:03+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+            "[2026-12-25 02:00:07+0800] [swu_ike] tunnel CONNECTED inner=2001:db8::1 pcscf=2001:db8::5 iface=ipsec0\n"
+            "[2026-12-25 04:00:00+0800] sending IKE_SA_INIT\n"
+            "[2026-12-25 04:00:01+0800] [swu_ike] received Notify: NO_PROPOSAL_CHOSEN (14, ERROR) protocol=0",
+        )
+        for log in cases:
+            with self.subTest(log=log), patch.multiple(
+                    status.engine,
+                    charon_log=lambda _iid, _tail=400, t=log: t,
+                    usim_status=lambda _iid: {},
+                    read_run_json=lambda _iid, _name: {"state": "DOWN"}):
+                code, _reason = status.classify_ike("1")
+            self.assertEqual(code, "tunnel_proposal")
 
     async def test_a_resolver_blip_does_not_mark_an_established_tunnel_down(self):
         # An established tunnel talks to an address, not a name. A DNS outage must surface

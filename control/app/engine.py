@@ -144,6 +144,11 @@ _SIP_EVIDENCE = re.compile(
     r"|'\d+' [Ff]atal response"
     r"|\b\d{3} Forbidden fatal response"    # Asterisk forbidden_retry_interval rejection line
     r"|VoLTE re-registration rejected with '\d+'"  # VoLTE re-REGISTER 5xx fallback notice
+    r"|VoLTE re-registration challenged with '\d+'"  # VoLTE re-REGISTER 401 rekey fallback notice
+    r"|VoLTE transport shut down(?: or unmonitored)? during '\d+'"  # dead-transport fallback notice
+    r"|VoLTE registration send failed"      # local VoLTE send/reset failure backoff warning
+    r"|Failed to schedule registration"     # local timer-scheduling failure warning
+    r"|Failed to create authenticated REGISTER request"
     r"|transport '[^']+' failed"            # the tunnel died under an established transport
     r"|Status: \w+"                         # Asterisk's own registration verdict
     r"|Security-Client:"
@@ -357,9 +362,16 @@ def registration_failure_evidence(log_tail: str) -> dict:
             re.search(r"(?:fatal|temporal) response '(\d+)'", low)
             or re.search(r"'(\d+)' fatal response", low)
             or re.search(r"\b(\d{3})\s+forbidden fatal response", low)
+            or re.search(r"volte re-registration challenged with '(\d+)'", low)
+            or re.search(r"volte re-registration rejected with '(\d+)'", low)
         )
         if match:
             return {"kind": "rejected", "sip_status": int(match.group(1))}
+        if ("volte registration send failed" in low
+                or "volte transport shut down" in low
+                or "failed to schedule registration" in low
+                or "failed to create authenticated register request" in low):
+            return {"kind": "local_failure"}
     return {"kind": "unknown"}
 
 
